@@ -13,21 +13,52 @@ The model is centred and framed automatically, lit by a single shadow-casting
 ```sh
 glbviewer path/to/model.glb
 glbviewer path/to/model.gltf
+glbviewer --view iso path/to/model.glb
 glbviewer --output render.png path/to/model.glb
-glbviewer --output render.png --size 1600x900 path/to/model.gltf
+glbviewer --output render.png --size 1600x900 --view 45,35 path/to/model.gltf
 glbviewer --output cube.png examples/cube.gltf
 ```
 
 The app takes exactly one model path. `--output <file.png>` saves one render
 without opening a window; `--size <WIDTHxHEIGHT>` sets its dimensions and
-defaults to `1920x1080`. Saved renders have a transparent background. Existing
-output files are not overwritten. Options can appear before or after the model
-path. A `.gltf` file can reference external `.bin` buffers and textures; these
-are resolved relative to the model's own directory.
+defaults to `1920x1080`. `--view <VIEW>` sets the initial camera/view
+orientation (for either the interactive window or `--output`): a preset
+(`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`/`isometric`) or
+`<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). Saved renders have a
+transparent background. Existing output files are not overwritten. Options can
+appear before or after the model path. A `.gltf` file can reference external
+`.bin` buffers and textures; these are resolved relative to the model's own
+directory.
 
 `examples/cube.gltf` is a self-contained example model. The headless render
 integration test requires a working graphics adapter and can be run with
 `cargo test --test headless_render -- --ignored`.
+
+### Initial view (`--view`)
+
+`--view <VIEW>` initializes the model's orientation in both interactive mode
+and `--output` renders. `<VIEW>` accepts a case-insensitive preset name or a
+`<yaw>,<pitch>` pair in degrees:
+
+| Preset              | Angles (`yaw,pitch`) | View                                  |
+| ------------------- | -------------------- | ------------------------------------- |
+| `front` (default)   | `0,0`                | Front (`+Z`)                          |
+| `back`              | `180,0`              | Back (`-Z`)                           |
+| `left`              | `-90,0`              | Left side (`-X`)                      |
+| `right`             | `90,0`               | Right side (`+X`)                     |
+| `top`               | `0,90`               | Top-down (`+Y`)                       |
+| `bottom`            | `0,-90`              | Bottom-up (`-Y`)                      |
+| `iso` / `isometric` | `45,35.26439`        | Isometric front-right-above           |
+
+For custom `<yaw>,<pitch>` angles in degrees:
+- `yaw` orbits horizontally around the vertical axis (`0` = front/`+Z`, `90` = right/`+X`, `-90` = left/`-X`, `180` = back/`-Z`).
+- `pitch` tilts vertically (`0` = level, positive = looking down from above, negative = looking up from below).
+
+```sh
+glbviewer --output iso.png --view iso path/to/model.glb
+glbviewer --output top.png --view top path/to/model.glb
+glbviewer --view -30,45 path/to/model.glb
+```
 
 ### Controls
 

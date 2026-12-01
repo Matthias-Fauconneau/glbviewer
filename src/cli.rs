@@ -1,10 +1,9 @@
 //! Command-line argument handling.
 
-use bevy::prelude::Resource;
+use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str =
-    "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,12 +31,36 @@ impl Default for RenderSize {
     }
 }
 
+/// Initial camera/view orientation, expressed as yaw and pitch angles in degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ViewAngle {
+    /// Horizontal orbit angle in degrees (`0` = front/+Z, `90` = right/+X, `-90` = left/-X, `180` = back/-Z).
+    pub yaw_deg: f32,
+    /// Vertical elevation angle in degrees (`0` = level, `90` = top/+Y, `-90` = bottom/-Y).
+    pub pitch_deg: f32,
+}
+
+impl ViewAngle {
+    /// Preset isometric view (45° yaw, ~35.26° pitch).
+    pub const ISOMETRIC: Self = Self {
+        yaw_deg: 45.0,
+        pitch_deg: 35.264_39,
+    };
+
+    /// Rotation applied to the model pivot to present this view to the `+Z` camera.
+    pub fn rotation(self) -> Quat {
+        Quat::from_rotation_x(self.pitch_deg.to_radians())
+            * Quat::from_rotation_y(-self.yaw_deg.to_radians())
+    }
+}
+
 /// Parsed command-line options, independent of the argument parsing library.
-#[derive(Resource, Debug, Clone, PartialEq, Eq)]
+#[derive(Resource, Debug, Clone, PartialEq)]
 pub struct CliOptions {
     pub model: ModelPath,
     pub output: Option<PathBuf>,
     pub size: RenderSize,
+    pub view: ViewAngle,
 }
 
 #[derive(Debug)]
@@ -89,6 +112,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut model = None;
     let mut output = None;
     let mut size = None;
+    let mut view = None;
     let mut options_ended = false;
 
     while let Some(arg) = args.next() {
@@ -127,6 +151,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--view" {
+            if view.is_some() {
+                return Err(CliError::Usage);
+            }
+            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
+                return Err(CliError::Usage);
+            };
+            view = Some(parse_view(&value).ok_or(CliError::Usage)?);
+            continue;
+        }
+
         if !options_ended && arg.to_string_lossy().starts_with('-') {
             return Err(CliError::Usage);
         }
@@ -145,7 +180,45 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         model,
         output,
         size: size.unwrap_or_default(),
+        view: view.unwrap_or_default(),
     })
+}
+
+fn parse_view(value: &str) -> Option<ViewAngle> {
+    match value.to_ascii_lowercase().as_str() {
+        "front" => Some(ViewAngle {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+        }),
+        "back" => Some(ViewAngle {
+            yaw_deg: 180.0,
+            pitch_deg: 0.0,
+        }),
+        "left" => Some(ViewAngle {
+            yaw_deg: -90.0,
+            pitch_deg: 0.0,
+        }),
+        "right" => Some(ViewAngle {
+            yaw_deg: 90.0,
+            pitch_deg: 0.0,
+        }),
+        "top" => Some(ViewAngle {
+            yaw_deg: 0.0,
+            pitch_deg: 90.0,
+        }),
+        "bottom" => Some(ViewAngle {
+            yaw_deg: 0.0,
+            pitch_deg: -90.0,
+        }),
+        "iso" | "isometric" => Some(ViewAngle::ISOMETRIC),
+        _ => {
+            let (yaw, pitch) = value.split_once(',')?;
+            let yaw_deg: f32 = yaw.trim().parse().ok()?;
+            let pitch_deg: f32 = pitch.trim().parse().ok()?;
+            (yaw_deg.is_finite() && pitch_deg.is_finite())
+                .then_some(ViewAngle { yaw_deg, pitch_deg })
+        }
+    }
 }
 
 fn parse_size(value: &str) -> Option<RenderSize> {
@@ -269,6 +342,92 @@ mod tests {
         let options = parse([valid_model().into_os_string()]).unwrap();
         assert_eq!(options.output, None);
         assert_eq!(options.size, RenderSize::default());
+        assert_eq!(options.view, ViewAngle::default());
+    }
+
+    #[test]
+    fn parses_named_and_numeric_views_with_or_without_output() {
+        let model = valid_model().into_os_string();
+
+        let iso = parse([
+            OsString::from("--view"),
+            OsString::from("iso"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(iso.view, ViewAngle::ISOMETRIC);
+        assert_eq!(iso.output, None);
+
+        let top = parse([
+            OsString::from("--view"),
+            OsString::from("TOP"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            top.view,
+            ViewAngle {
+                yaw_deg: 0.0,
+                pitch_deg: 90.0
+            }
+        );
+
+        let custom = parse([
+            model,
+            OsString::from("--view"),
+            OsString::from("-45, 30.5"),
+        ])
+        .unwrap();
+        assert_eq!(
+            custom.view,
+            ViewAngle {
+                yaw_deg: -45.0,
+                pitch_deg: 30.5
+            }
+        );
+    }
+
+    #[test]
+    fn view_rotation_faces_expected_direction() {
+        let front = ViewAngle::default().rotation();
+        assert!(front.abs_diff_eq(Quat::IDENTITY, 1e-6));
+
+        // Right view (yaw +90°): model's +X axis should face the camera (+Z).
+        let right = parse_view("right").unwrap().rotation();
+        assert!((right * bevy::prelude::Vec3::X).abs_diff_eq(bevy::prelude::Vec3::Z, 1e-5));
+
+        // Top view (pitch +90°): model's +Y axis should face the camera (+Z).
+        let top = parse_view("top").unwrap().rotation();
+        assert!((top * bevy::prelude::Vec3::Y).abs_diff_eq(bevy::prelude::Vec3::Z, 1e-5));
+    }
+
+    #[test]
+    fn rejects_invalid_or_duplicate_view_options() {
+        let model = valid_model().into_os_string();
+        for bad in ["unknown", "45", "45,NaN", "inf,10", "1,2,3"] {
+            assert!(
+                matches!(
+                    parse([
+                        OsString::from("--view"),
+                        OsString::from(bad),
+                        model.clone(),
+                    ]),
+                    Err(CliError::Usage)
+                ),
+                "expected usage error for --view {bad}"
+            );
+        }
+
+        assert!(matches!(
+            parse([
+                OsString::from("--view"),
+                OsString::from("iso"),
+                OsString::from("--view"),
+                OsString::from("top"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
     }
 
     #[test]
