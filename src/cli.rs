@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--uv-grid] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +61,7 @@ pub struct CliOptions {
     pub output: Option<PathBuf>,
     pub size: RenderSize,
     pub view: ViewAngle,
+    pub uv_grid: bool,
 }
 
 #[derive(Debug)]
@@ -113,6 +114,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut output = None;
     let mut size = None;
     let mut view = None;
+    let mut uv_grid = false;
     let mut options_ended = false;
 
     while let Some(arg) = args.next() {
@@ -162,6 +164,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--uv-grid" {
+            if uv_grid {
+                return Err(CliError::Usage);
+            }
+            uv_grid = true;
+            continue;
+        }
+
         if !options_ended && arg.to_string_lossy().starts_with('-') {
             return Err(CliError::Usage);
         }
@@ -181,6 +191,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         output,
         size: size.unwrap_or_default(),
         view: view.unwrap_or_default(),
+        uv_grid,
     })
 }
 
@@ -343,6 +354,26 @@ mod tests {
         assert_eq!(options.output, None);
         assert_eq!(options.size, RenderSize::default());
         assert_eq!(options.view, ViewAngle::default());
+        assert!(!options.uv_grid);
+    }
+
+    #[test]
+    fn parses_uv_grid_and_rejects_duplicate() {
+        let model = valid_model().into_os_string();
+        let options = parse([OsString::from("--uv-grid"), model.clone()]).unwrap();
+        assert!(options.uv_grid);
+
+        let options_after = parse([model.clone(), OsString::from("--uv-grid")]).unwrap();
+        assert!(options_after.uv_grid);
+
+        assert!(matches!(
+            parse([
+                OsString::from("--uv-grid"),
+                OsString::from("--uv-grid"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
     }
 
     #[test]

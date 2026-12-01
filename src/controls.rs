@@ -8,6 +8,7 @@ use bevy::{
 use crate::{
     camera::{self, Zoom},
     model::Pivot,
+    uv_grid::UvGridMode,
 };
 
 /// Radians of rotation per pixel of mouse movement.
@@ -24,7 +25,14 @@ pub struct ControlsPlugin;
 
 impl Plugin for ControlsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, (rotate_model, zoom_view.before(camera::apply_zoom)));
+        app.add_systems(
+            Update,
+            (
+                rotate_model,
+                zoom_view.before(camera::apply_zoom),
+                toggle_uv_grid,
+            ),
+        );
     }
 }
 
@@ -63,6 +71,15 @@ fn zoom_view(
     } else if lines != 0.0 {
         // Exponential, so that scrolling back the same amount undoes the zoom.
         zoom.zoom_by(ZOOM_PER_LINE.powf(lines));
+    }
+}
+
+/// Pressing U toggles the UV test/debug grid mode.
+fn toggle_uv_grid(keys: Res<ButtonInput<KeyCode>>, uv_grid: Option<ResMut<UvGridMode>>) {
+    if keys.just_pressed(KeyCode::KeyU)
+        && let Some(mut uv_grid) = uv_grid
+    {
+        uv_grid.toggle();
     }
 }
 
@@ -168,5 +185,44 @@ mod tests {
             scroll_lines(MouseScrollUnit::Pixel, 2.5 * PIXELS_PER_LINE),
             2.5
         );
+    }
+
+    #[test]
+    fn u_key_toggles_uv_grid_mode() {
+        let mut app = app();
+        app.init_resource::<UvGridMode>();
+        assert!(!app.world().resource::<UvGridMode>().enabled);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyU,
+            logical_key: Key::Character("u".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(app.world().resource::<UvGridMode>().enabled);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyU,
+            logical_key: Key::Character("u".into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyU,
+            logical_key: Key::Character("u".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(!app.world().resource::<UvGridMode>().enabled);
     }
 }

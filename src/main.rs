@@ -9,6 +9,7 @@ mod lighting;
 mod model;
 mod render;
 mod texture_ext;
+mod uv_grid;
 
 use bevy::{
     app::ScheduleRunnerPlugin, asset::io::AssetSourceId, prelude::*, window::ExitCondition,
@@ -69,6 +70,7 @@ fn main() -> AppExit {
         camera::CameraPlugin,
         lighting::LightingPlugin,
         controls::ControlsPlugin,
+        uv_grid::UvGridPlugin,
     ));
     app.run()
 }
