@@ -35,14 +35,15 @@ impl Plugin for ModelPlugin {
 #[derive(Component)]
 pub struct Pivot;
 
-/// The spawned glTF scene, offset so its bounding-box centre sits on the pivot.
+/// The spawned glTF scene, kept at its original world-space coordinates.
 #[derive(Component)]
 pub struct Model;
 
 /// Bounding sphere of the model in pivot space, inserted once the model has
-/// been measured and centred. Other plugins react to it being added.
+/// been measured. Other plugins react to it being added.
 #[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct ModelBounds {
+    pub center: Vec3,
     pub radius: f32,
 }
 
@@ -166,16 +167,16 @@ fn check_model_dependencies(
     }
 }
 
-/// Once the model's meshes have bounding boxes, centre the model on the pivot
-/// and publish its size as [`ModelBounds`].
+/// Once the model's meshes have bounding boxes, publish its centre and size as
+/// [`ModelBounds`].
 fn measure_model(
     mut commands: Commands,
-    model: Single<(Entity, &mut Transform), With<Model>>,
+    model: Single<Entity, With<Model>>,
     pivot: Single<&GlobalTransform, With<Pivot>>,
     children: Query<&Children>,
     meshes: Query<(&Aabb, &GlobalTransform)>,
 ) {
-    let (model, mut model_transform) = model.into_inner();
+    let model = model.into_inner();
 
     // Measure in pivot space so that rotating the model before it finished
     // loading doesn't skew the centring.
@@ -190,10 +191,7 @@ fn measure_model(
         return;
     };
 
-    // The model is a direct child of the pivot, so shifting it by the centre
-    // (in pivot space) puts that centre on the pivot.
-    model_transform.translation -= center;
-    commands.insert_resource(ModelBounds { radius });
+    commands.insert_resource(ModelBounds { center, radius });
 }
 
 /// Centre and radius of a sphere enclosing all the given local-space boxes
@@ -292,7 +290,10 @@ mod tests {
             .spawn((Model, ChildOf(pivot)))
             .id();
         app.insert_resource(ModelHandle(gltf_handle.clone()))
-            .insert_resource(ModelBounds { radius: 1.0 })
+            .insert_resource(ModelBounds {
+                center: Vec3::ZERO,
+                radius: 1.0,
+            })
             .insert_resource(ModelAssetsLoaded);
 
         // Update the Gltf asset to point to scene_b and emit AssetEvent::Modified.

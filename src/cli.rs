@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--ortho] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--ortho] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +95,7 @@ pub struct CliOptions {
     pub view_control: ViewControl,
     pub uv_grid: bool,
     pub normals: bool,
+    pub world_y: bool,
     pub ortho: bool,
 }
 
@@ -152,6 +153,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut view_control = None;
     let mut uv_grid = false;
     let mut normals = false;
+    let mut world_y = false;
     let mut ortho = false;
     let mut options_ended = false;
 
@@ -240,6 +242,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--world-y" {
+            if world_y {
+                return Err(CliError::Usage);
+            }
+            world_y = true;
+            continue;
+        }
+
         if !options_ended && arg == "--ortho" {
             if ortho {
                 return Err(CliError::Usage);
@@ -257,7 +267,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     }
 
     let model = model.ok_or(CliError::Usage)?;
-    if (size.is_some() && output.is_none()) || (uv_grid && normals) {
+    let mode_count = u8::from(uv_grid) + u8::from(normals) + u8::from(world_y);
+    if (size.is_some() && output.is_none()) || mode_count > 1 {
         return Err(CliError::Usage);
     }
 
@@ -271,6 +282,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         view_control: view_control.unwrap_or_default(),
         uv_grid,
         normals,
+        world_y,
         ortho,
     })
 }
@@ -540,6 +552,43 @@ mod tests {
             parse([
                 OsString::from("--uv-grid"),
                 OsString::from("--normals"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
+    }
+
+    #[test]
+    fn parses_world_y_and_rejects_duplicate_or_conflicting_modes() {
+        let model = valid_model().into_os_string();
+        let options = parse([OsString::from("--world-y"), model.clone()]).unwrap();
+        assert!(options.world_y);
+
+        let options_after = parse([model.clone(), OsString::from("--world-y")]).unwrap();
+        assert!(options_after.world_y);
+
+        assert!(matches!(
+            parse([
+                OsString::from("--world-y"),
+                OsString::from("--world-y"),
+                model.clone(),
+            ]),
+            Err(CliError::Usage)
+        ));
+
+        assert!(matches!(
+            parse([
+                OsString::from("--uv-grid"),
+                OsString::from("--world-y"),
+                model.clone(),
+            ]),
+            Err(CliError::Usage)
+        ));
+
+        assert!(matches!(
+            parse([
+                OsString::from("--normals"),
+                OsString::from("--world-y"),
                 model,
             ]),
             Err(CliError::Usage)

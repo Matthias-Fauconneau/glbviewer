@@ -120,3 +120,47 @@ fn renders_the_example_cube_normals_to_16bit_png() {
 
     std::fs::remove_file(output).unwrap();
 }
+
+/// Exercises `--world-y --output` and verifies single-channel 16-bit grayscale PNG output.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_the_example_cube_world_y_to_16bit_grayscale_png() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let output = std::env::temp_dir().join(format!(
+        "glbviewer-cube-world-y-{}-{}.png",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args([
+            "--world-y",
+            "--output",
+            output.to_str().unwrap(),
+            "--size",
+            "320x240",
+        ])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let decoded = image::open(&output).unwrap();
+    assert_eq!(decoded.color(), image::ColorType::L16);
+    let image = decoded.to_luma16();
+    assert_eq!(image.dimensions(), (320, 240));
+
+    let non_zero_pixels = image.pixels().filter(|pixel| pixel.0[0] > 0).count();
+    let zero_pixels = image.pixels().filter(|pixel| pixel.0[0] == 0).count();
+    assert!(non_zero_pixels > 100, "render contains no non-zero height pixels");
+    assert!(zero_pixels > 100, "render background is not zero");
+
+    std::fs::remove_file(output).unwrap();
+}

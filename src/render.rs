@@ -25,6 +25,7 @@ use crate::{
     lighting,
     model::{ModelAssetsLoaded, ModelBounds},
     normals::NormalsSyncSet,
+    world_y::WorldYSyncSet,
 };
 
 pub struct CapturePlugin;
@@ -37,7 +38,8 @@ impl Plugin for CapturePlugin {
             request_capture
                 .after(camera::frame_model)
                 .after(lighting::fit_shadows)
-                .after(NormalsSyncSet),
+                .after(NormalsSyncSet)
+                .after(WorldYSyncSet),
         );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -97,12 +99,14 @@ fn request_capture(
     *requested = true;
 
     let path = options.output.clone().expect("checked above");
+    let grayscale_16 = options.world_y;
     commands
         .spawn(Screenshot::image(target.expect("checked above").0.clone()))
         .observe(
             move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| match save_png(
                 &event.image,
                 &path,
+                grayscale_16,
             ) {
                 Ok(()) => {
                     info!("Saved render to {}", path.display());
@@ -116,9 +120,17 @@ fn request_capture(
         );
 }
 
-fn save_png(image: &Image, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
+fn save_png(
+    image: &Image,
+    path: &Path,
+    grayscale_16: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     let dynamic = if image.texture_descriptor.format == TextureFormat::Rgba16Float {
-        rgba16float_to_dynamic(image)?
+        if grayscale_16 {
+            rgba16float_to_luma16_dynamic(image)?
+        } else {
+            rgba16float_to_dynamic(image)?
+        }
     } else {
         image.clone().try_into_dynamic()?
     };
@@ -131,7 +143,7 @@ fn save_png(image: &Image, path: &Path) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-fn rgba16float_to_dynamic(image: &Image) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+fn rgba16float_data(image: &Image) -> Result<&[u8], Box<dyn std::error::Error>> {
     let width = image.width();
     let height = image.height();
     let data = image
@@ -146,21 +158,54 @@ fn rgba16float_to_dynamic(image: &Image) -> Result<image::DynamicImage, Box<dyn 
         )
         .into());
     }
+    Ok(data)
+}
+
+fn f16_bytes_to_u16(chunk: &[u8]) -> u16 {
+    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+    let value = f16_to_f32(bits);
+    let normalized = if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    };
+    (normalized * 65535.0).round() as u16
+}
+
+fn rgba16float_to_dynamic(image: &Image) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    let width = image.width();
+    let height = image.height();
+    let data = rgba16float_data(image)?;
     let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
     for chunk in data.chunks_exact(2) {
-        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
-        let value = f16_to_f32(bits);
-        let normalized = if value.is_nan() {
-            0.0
-        } else {
-            value.clamp(0.0, 1.0)
-        };
-        pixels.push((normalized * 65535.0).round() as u16);
+        pixels.push(f16_bytes_to_u16(chunk));
     }
     let buffer =
         image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(width, height, pixels)
             .ok_or("failed to build 16-bit RGBA image buffer")?;
     Ok(image::DynamicImage::ImageRgba16(buffer))
+}
+
+fn rgba16float_to_luma16_dynamic(
+    image: &Image,
+) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    let width = image.width();
+    let height = image.height();
+    let data = rgba16float_data(image)?;
+    let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
+    for pixel in data.chunks_exact(8) {
+        let alpha = f16_bytes_to_u16(&pixel[6..8]);
+        let luma = if alpha == 0 {
+            0
+        } else {
+            f16_bytes_to_u16(&pixel[0..2])
+        };
+        pixels.push(luma);
+    }
+    let buffer =
+        image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(width, height, pixels)
+            .ok_or("failed to build 16-bit grayscale image buffer")?;
+    Ok(image::DynamicImage::ImageLuma16(buffer))
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -213,10 +258,10 @@ mod tests {
             .unwrap()
             .copy_from_slice(&[10, 20, 30, 0]);
 
-        save_png(&image, &path).unwrap();
+        save_png(&image, &path, false).unwrap();
         let saved = image::open(&path).unwrap().to_rgba8();
         assert_eq!(saved.get_pixel(0, 0).0, [10, 20, 30, 0]);
-        assert!(save_png(&image, &path).is_err());
+        assert!(save_png(&image, &path, false).is_err());
 
         fs::remove_file(path).unwrap();
     }
@@ -237,11 +282,39 @@ mod tests {
             .collect();
         image.data.as_mut().unwrap().copy_from_slice(&bytes);
 
-        save_png(&image, &path).unwrap();
+        save_png(&image, &path, false).unwrap();
         let decoded = image::open(&path).unwrap();
         assert_eq!(decoded.color(), image::ColorType::Rgba16);
         let rgba16 = decoded.to_rgba16();
         assert_eq!(rgba16.get_pixel(0, 0).0, [0, 32768, 65535, 65535]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saves_16bit_grayscale_png_from_rgba16float() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "glbviewer-luma16-{}-{}.png",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        let mut image = Image::new_target_texture(2, 1, TextureFormat::Rgba16Float, None);
+        // Pixel 0: opaque height 0.5 (0x3800); Pixel 1: transparent background (alpha 0.0).
+        let bytes: Vec<u8> = [
+            0x3800u16, 0x3800u16, 0x3800u16, 0x3C00u16, 0x3C00u16, 0x3C00u16, 0x3C00u16, 0x0000u16,
+        ]
+        .into_iter()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+        image.data.as_mut().unwrap().copy_from_slice(&bytes);
+
+        save_png(&image, &path, true).unwrap();
+        let decoded = image::open(&path).unwrap();
+        assert_eq!(decoded.color(), image::ColorType::L16);
+        let luma16 = decoded.to_luma16();
+        assert_eq!(luma16.get_pixel(0, 0).0, [32768]);
+        assert_eq!(luma16.get_pixel(1, 0).0, [0]);
 
         fs::remove_file(path).unwrap();
     }
@@ -267,6 +340,7 @@ mod tests {
                 view_control: ViewControl::default(),
                 uv_grid: false,
                 normals: false,
+                world_y: false,
                 ortho: false,
             })
             .add_plugins(CapturePlugin);
@@ -290,7 +364,10 @@ mod tests {
         assert_eq!(screenshots.iter(app.world()).count(), 0);
 
         // With ModelBounds alone, still waits for ModelAssetsLoaded.
-        app.insert_resource(ModelBounds { radius: 1.0 });
+        app.insert_resource(ModelBounds {
+            center: Vec3::ZERO,
+            radius: 1.0,
+        });
         app.update();
         assert!(!app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
         assert_eq!(screenshots.iter(app.world()).count(), 0);

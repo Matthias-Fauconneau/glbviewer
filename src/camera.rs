@@ -94,10 +94,15 @@ fn spawn_camera(
             error!("offscreen rendering requires Bevy's image assets");
             return;
         };
-        let format = if options.normals {
+        let format = if options.normals || options.world_y {
             TextureFormat::Rgba16Float
         } else {
             TextureFormat::Rgba8UnormSrgb
+        };
+        let clear_color = if options.world_y {
+            Color::srgba(0.0, 0.0, 0.0, 0.0)
+        } else {
+            Color::srgba(0.15, 0.15, 0.18, 0.0)
         };
         let target = images.add(Image::new_target_texture(
             options.size.width,
@@ -109,7 +114,7 @@ fn spawn_camera(
         commands.spawn((
             Camera3d::default(),
             Camera {
-                clear_color: ClearColorConfig::Custom(Color::srgba(0.15, 0.15, 0.18, 0.0)),
+                clear_color: ClearColorConfig::Custom(clear_color),
                 ..default()
             },
             RenderTarget::Image(target.into()),
@@ -121,7 +126,7 @@ fn spawn_camera(
     }
 }
 
-/// Moves the camera along +Z, looking at the pivot, until the model fits the
+/// Moves the camera along +Z from the model's centre until the model fits the
 /// unzoomed view.
 pub fn frame_model(
     bounds: Res<ModelBounds>,
@@ -133,8 +138,9 @@ pub fn frame_model(
     let distance = fit_distance(bounds.radius, FOV, aspect);
     let (transform, projection) = &mut *camera;
     let rotation = transform.rotation;
-    **transform = Transform::from_translation(rotation * Vec3::new(0.0, 0.0, distance))
-        .with_rotation(rotation);
+    **transform =
+        Transform::from_translation(bounds.center + rotation * Vec3::new(0.0, 0.0, distance))
+            .with_rotation(rotation);
     if let Projection::Orthographic(orthographic) = &mut **projection {
         let diameter = 2.0 * bounds.radius * FRAME_MARGIN;
         orthographic.scaling_mode = ScalingMode::AutoMin {
@@ -260,12 +266,16 @@ mod tests {
             view_control: ViewControl::default(),
             uv_grid: false,
             normals: false,
+            world_y: false,
             ortho: true,
         })
         .add_plugins((MinimalPlugins, CameraPlugin));
 
         app.update();
-        app.insert_resource(ModelBounds { radius: 500.0 });
+        app.insert_resource(ModelBounds {
+            center: Vec3::ZERO,
+            radius: 500.0,
+        });
         app.update();
 
         let mut query = app

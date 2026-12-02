@@ -60,7 +60,7 @@ pub fn fit_shadows(
 ) {
     // Cascade distances are measured from the camera, which looks at the
     // model's centre.
-    let distance = camera.translation.length();
+    let distance = (camera.translation - bounds.center).length();
     let reach = bounds.radius * 1.5;
     commands.entity(*sun).insert(
         CascadeShadowConfigBuilder {
@@ -102,6 +102,7 @@ mod tests {
             view_control: ViewControl::default(),
             uv_grid: false,
             normals: false,
+            world_y: false,
             ortho: false,
         })
         .add_plugins(TransformPlugin)

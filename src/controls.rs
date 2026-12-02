@@ -10,8 +10,10 @@ use bevy::{
 use crate::{
     camera::{self, Zoom},
     cli::{CliOptions, ViewControl},
+    model::ModelBounds,
     normals::NormalsMode,
     uv_grid::UvGridMode,
+    world_y::WorldYMode,
 };
 
 /// Radians of rotation per pixel of mouse movement.
@@ -39,6 +41,7 @@ impl Plugin for ControlsPlugin {
                     zoom_view.before(camera::apply_zoom),
                     toggle_uv_grid,
                     toggle_normals,
+                    toggle_world_y,
                 ),
             );
     }
@@ -93,6 +96,7 @@ fn orbit_camera(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     view_control: Res<ViewControl>,
+    bounds: Option<Res<ModelBounds>>,
     mut turntable: ResMut<TurntableAngles>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
@@ -110,9 +114,10 @@ fn orbit_camera(
             camera.rotation * Quat::from_rotation_x(-delta.y) * Quat::from_rotation_y(-delta.x)
         }
     };
-    let distance = camera.translation.length();
+    let target = bounds.map_or(Vec3::ZERO, |bounds| bounds.center);
+    let distance = (camera.translation - target).length();
     camera.rotation = rotation;
-    camera.translation = rotation * Vec3::new(0.0, 0.0, distance);
+    camera.translation = target + rotation * Vec3::new(0.0, 0.0, distance);
 }
 
 /// Scrolling up zooms in and scrolling down zooms out; Backspace resets the
@@ -142,15 +147,19 @@ fn toggle_uv_grid(
     keys: Res<ButtonInput<KeyCode>>,
     uv_grid: Option<ResMut<UvGridMode>>,
     normals: Option<ResMut<NormalsMode>>,
+    world_y: Option<ResMut<WorldYMode>>,
 ) {
     if keys.just_pressed(KeyCode::KeyU)
         && let Some(mut uv_grid) = uv_grid
     {
         uv_grid.toggle();
-        if uv_grid.enabled
-            && let Some(mut normals) = normals
-        {
-            normals.enabled = false;
+        if uv_grid.enabled {
+            if let Some(mut normals) = normals {
+                normals.enabled = false;
+            }
+            if let Some(mut world_y) = world_y {
+                world_y.enabled = false;
+            }
         }
     }
 }
@@ -160,15 +169,41 @@ fn toggle_normals(
     keys: Res<ButtonInput<KeyCode>>,
     normals: Option<ResMut<NormalsMode>>,
     uv_grid: Option<ResMut<UvGridMode>>,
+    world_y: Option<ResMut<WorldYMode>>,
 ) {
     if keys.just_pressed(KeyCode::KeyN)
         && let Some(mut normals) = normals
     {
         normals.toggle();
-        if normals.enabled
-            && let Some(mut uv_grid) = uv_grid
-        {
-            uv_grid.enabled = false;
+        if normals.enabled {
+            if let Some(mut uv_grid) = uv_grid {
+                uv_grid.enabled = false;
+            }
+            if let Some(mut world_y) = world_y {
+                world_y.enabled = false;
+            }
+        }
+    }
+}
+
+/// Pressing Y toggles the world-space Y height mode.
+fn toggle_world_y(
+    keys: Res<ButtonInput<KeyCode>>,
+    world_y: Option<ResMut<WorldYMode>>,
+    uv_grid: Option<ResMut<UvGridMode>>,
+    normals: Option<ResMut<NormalsMode>>,
+) {
+    if keys.just_pressed(KeyCode::KeyY)
+        && let Some(mut world_y) = world_y
+    {
+        world_y.toggle();
+        if world_y.enabled {
+            if let Some(mut uv_grid) = uv_grid {
+                uv_grid.enabled = false;
+            }
+            if let Some(mut normals) = normals {
+                normals.enabled = false;
+            }
         }
     }
 }
@@ -176,6 +211,7 @@ fn toggle_normals(
 /// Pressing T toggles between turntable and orbital view control.
 fn toggle_view_control(
     keys: Res<ButtonInput<KeyCode>>,
+    bounds: Option<Res<ModelBounds>>,
     mut view_control: ResMut<ViewControl>,
     mut turntable: ResMut<TurntableAngles>,
     mut camera: Option<Single<&mut Transform, With<Camera3d>>>,
@@ -189,9 +225,10 @@ fn toggle_view_control(
             if let Some(camera) = camera.as_deref_mut() {
                 *turntable = TurntableAngles::from_rotation(camera.rotation);
                 let rotation = turntable.rotation();
-                let distance = camera.translation.length();
+                let target = bounds.map_or(Vec3::ZERO, |bounds| bounds.center);
+                let distance = (camera.translation - target).length();
                 camera.rotation = rotation;
-                camera.translation = rotation * Vec3::new(0.0, 0.0, distance);
+                camera.translation = target + rotation * Vec3::new(0.0, 0.0, distance);
             }
             ViewControl::Turntable
         }
@@ -385,6 +422,49 @@ mod tests {
         assert!(!app.world().resource::<NormalsMode>().enabled);
     }
 
+    #[test]
+    fn y_key_toggles_world_y_mode_and_disables_other_modes() {
+        let mut app = app();
+        app.init_resource::<WorldYMode>()
+            .init_resource::<NormalsMode>()
+            .init_resource::<UvGridMode>();
+        app.world_mut().resource_mut::<NormalsMode>().enabled = true;
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyY,
+            logical_key: Key::Character("y".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(app.world().resource::<WorldYMode>().enabled);
+        assert!(!app.world().resource::<NormalsMode>().enabled);
+        assert!(!app.world().resource::<UvGridMode>().enabled);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyY,
+            logical_key: Key::Character("y".into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyY,
+            logical_key: Key::Character("y".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(!app.world().resource::<WorldYMode>().enabled);
+    }
+
     fn drag_left(app: &mut App, delta: Vec2) {
         app.world_mut().write_message(MouseButtonInput {
             button: MouseButton::Left,
@@ -489,6 +569,7 @@ mod tests {
             view_control: ViewControl::default(),
             uv_grid: false,
             normals: false,
+            world_y: false,
             ortho: true,
         })
         .add_plugins((

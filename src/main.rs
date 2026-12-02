@@ -11,6 +11,7 @@ mod normals;
 mod render;
 mod texture_ext;
 mod uv_grid;
+mod world_y;
 
 use bevy::{
     app::ScheduleRunnerPlugin,
@@ -96,6 +97,7 @@ fn main() -> AppExit {
         controls::ControlsPlugin,
         normals::NormalsPlugin,
         uv_grid::UvGridPlugin,
+        world_y::WorldYPlugin,
     ));
     app.run()
 }

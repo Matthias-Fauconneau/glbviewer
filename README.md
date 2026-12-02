@@ -18,6 +18,7 @@ glbviewer --light -45,60 path/to/model.glb
 glbviewer --view-control orbital path/to/model.glb
 glbviewer --uv-grid path/to/model.glb
 glbviewer --normals path/to/model.glb
+glbviewer --world-y path/to/model.glb
 glbviewer --ortho path/to/model.glb
 glbviewer --output render.png path/to/model.glb
 glbviewer --output render.png --size 1600x900 --view 45,35 path/to/model.gltf
@@ -38,6 +39,8 @@ sets how mouse-dragging rotates the model (`turntable`, the default, or
 in UV test/debug grid mode, replacing model textures with a generated UV grid.
 `--normals` renders world-space surface normals (mapped from `[-1, 1]` to
 `[0, 1]`; with `--output`, saved as a 16-bit PNG).
+`--world-y` renders raw world-space Y height (clamped to `[0, 1]`; with
+`--output`, saved as a single-channel 16-bit grayscale PNG).
 `--ortho` uses an orthographic projection instead of the default perspective
 camera.
 Saved renders have a
@@ -87,6 +90,7 @@ glbviewer --view -30,45 path/to/model.glb
 | T                                  | Toggle turntable / orbital view control |
 | U                                  | Toggle UV test/debug grid mode          |
 | N                                  | Toggle world-space surface normals mode |
+| Y                                  | Toggle world-space Y height mode        |
 
 Only the first scene in the file (`Scene0`) is shown.
 
