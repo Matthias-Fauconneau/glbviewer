@@ -12,7 +12,14 @@ mod texture_ext;
 mod uv_grid;
 
 use bevy::{
-    app::ScheduleRunnerPlugin, asset::io::AssetSourceId, prelude::*, window::ExitCondition,
+    app::ScheduleRunnerPlugin,
+    asset::io::AssetSourceId,
+    prelude::*,
+    render::{
+        RenderPlugin,
+        settings::{Backends, RenderCreation, WgpuSettings},
+    },
+    window::ExitCondition,
     winit::WinitPlugin,
 };
 
@@ -37,10 +44,18 @@ fn main() -> AppExit {
             texture_ext::asset_source(model_dir.clone()),
         );
 
-    let default_plugins = DefaultPlugins.set(AssetPlugin {
-        file_path: model_dir,
-        ..default()
-    });
+    let default_plugins = DefaultPlugins
+        .set(AssetPlugin {
+            file_path: model_dir,
+            ..default()
+        })
+        .set(RenderPlugin {
+            render_creation: RenderCreation::Automatic(Box::new(WgpuSettings {
+                backends: Some(Backends::VULKAN),
+                ..default()
+            })),
+            ..default()
+        });
     if save_render {
         app.add_plugins(
             default_plugins
