@@ -33,6 +33,13 @@ fn main() -> AppExit {
     };
 
     let save_render = options.output.is_some();
+    if save_render && std::env::var_os("XDG_RUNTIME_DIR").is_none() {
+        // SAFETY: Called at the start of `main()` while the process is still
+        // single-threaded, before `App::new()` or Bevy's thread pools start.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", std::env::temp_dir());
+        }
+    }
     let model_dir = options.model.dir.clone();
     let model_file = options.model.file.clone();
     let mut app = App::new();
