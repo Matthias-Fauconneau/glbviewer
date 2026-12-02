@@ -170,7 +170,10 @@ impl std::error::Error for CliError {}
 #[command(
     name = "glbviewer",
     version,
-    about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models"
+    about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
+    after_long_help = "Saved renders have a transparent background and never overwrite existing files.\n\
+        With --output, --mode normals saves a 16-bit PNG and --mode world-y saves a\n\
+        single-channel 16-bit grayscale PNG."
 )]
 struct CliArgs {
     /// Path to the .glb or .gltf model file.
@@ -181,11 +184,11 @@ struct CliArgs {
     #[arg(long, value_name = "FILE.PNG", value_parser = parse_output_path)]
     output: Option<PathBuf>,
 
-    /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; supports math expressions.
+    /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; supports math expressions [default: 1920x1080].
     #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
     size: Option<RenderSize>,
 
-    /// Initial camera/view orientation (preset or <YAW,PITCH> in degrees).
+    /// Initial camera/view orientation: preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH> in degrees.
     #[arg(long, default_value = "front", allow_hyphen_values = true, value_parser = parse_view)]
     view: ViewAngle,
 

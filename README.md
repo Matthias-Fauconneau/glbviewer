@@ -27,31 +27,11 @@ glbviewer --output render.png --size 1600x900 --view 45,35 path/to/model.gltf
 glbviewer --output cube.png examples/cube.gltf
 ```
 
-The app takes exactly one model path. `--output <file.png>` saves one render
-without opening a window; `--size <SIZE|WIDTHxHEIGHT>` sets its dimensions
-(a single value produces a square output, and simple math expressions like
-`2^10` or `1920/2x1080/2` are accepted) and defaults to `1920x1080`. `--view <VIEW>` sets the initial camera/view
-orientation (for either the interactive window or `--output`): a preset
-(`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`/`isometric`) or
-`<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). `--light <YAW,PITCH>`
-sets the directional sun angle in degrees in scene space (using the same
-`<yaw>,<pitch>` conventions pointing toward the light source, so it rotates with
-the model rather than staying fixed to the view). `--view-control <MODE>`
-sets how mouse-dragging rotates the model (`turntable`, the default, or
-`orbital`). `--mode <MODE>` sets the rendering mode: `lit` (default PBR),
-`uv-grid` (replaces model textures with a generated UV grid), `normals`
-(world-space surface normals mapped from `[-1, 1]` to `[0, 1]`; with `--output`,
-saved as a 16-bit PNG), `world-y` (raw world-space Y height clamped to `[0, 1]`;
-with `--output`, saved as a single-channel 16-bit grayscale PNG), or `albedo`
-(flat unlit base color without lighting or tone mapping).
-`--ortho` uses an orthographic projection instead of the default perspective
-camera. `--scale <SCALE>` sets an explicit view scale (accepting simple math
-expressions like `1/6`) and disables automatic model-size fitting.
-Saved renders have a
-transparent background. Existing output files are not overwritten. Options can
-appear before or after the model path. A `.gltf` file can reference external
-`.bin` buffers and textures; these are resolved relative to the model's own
-directory.
+Run `glbviewer --help` for the full list of options and rendering modes.
+
+Saved renders have a transparent background and never overwrite existing files.
+A `.gltf` file can reference external `.bin` buffers and textures; these are
+resolved relative to the model's own directory.
 
 `examples/cube.gltf` is a self-contained example model. The headless render
 integration test requires a working graphics adapter and can be run with
