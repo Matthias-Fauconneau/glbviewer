@@ -47,6 +47,7 @@ fn main() -> AppExit {
     let default_plugins = DefaultPlugins
         .set(AssetPlugin {
             file_path: model_dir,
+            watch_for_changes_override: Some(!save_render),
             ..default()
         })
         .set(RenderPlugin {

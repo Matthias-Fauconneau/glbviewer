@@ -19,13 +19,14 @@ use std::{
     borrow::Cow,
     collections::HashSet,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use base64::Engine;
 use bevy::{
     asset::io::{
-        AssetReader, AssetReaderError, AssetSourceBuilder, ErasedAssetReader, PathStream, Reader,
-        VecReader, file::FileAssetReader,
+        AssetReader, AssetReaderError, AssetSource, AssetSourceBuilder, ErasedAssetReader,
+        PathStream, Reader, VecReader, file::FileAssetReader,
     },
     prelude::*,
 };
@@ -54,9 +55,18 @@ const KTX2_HEADER_LEN: usize = 48;
 const KTX2_BASIS_LZ: u32 = 1;
 
 /// The default asset source, reading files under `dir` through a
-/// [`PatchingReader`]. Must be registered before `AssetPlugin`.
+/// [`PatchingReader`] and watching `dir` for changes. Must be registered before
+/// `AssetPlugin`.
 pub fn asset_source(dir: String) -> AssetSourceBuilder {
-    AssetSourceBuilder::new(move || Box::new(PatchingReader(Box::new(FileAssetReader::new(&dir)))))
+    let reader_dir = dir.clone();
+    AssetSourceBuilder::new(move || {
+        Box::new(PatchingReader(Box::new(FileAssetReader::new(&reader_dir))))
+    })
+    .with_watcher(AssetSource::get_default_watcher(
+        dir,
+        Duration::from_millis(300),
+    ))
+    .with_watch_warning(AssetSource::get_default_watch_warning())
 }
 
 /// Wraps another reader, rewriting `.gltf`/`.glb` files as described in the
