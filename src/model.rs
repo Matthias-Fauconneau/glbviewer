@@ -7,7 +7,6 @@ use bevy::{
     prelude::*,
 };
 
-use crate::cli::CliOptions;
 
 /// Loads the glTF file `file` (relative to the asset root) and spawns its
 /// default scene under a [`Pivot`].
@@ -53,7 +52,7 @@ pub struct ModelBounds {
 pub struct ModelAssetsLoaded;
 
 #[derive(Resource)]
-struct ModelFile(String);
+pub struct ModelFile(String);
 
 /// The glTF file while it is loading.
 #[derive(Resource)]
@@ -64,20 +63,8 @@ struct PendingModel(Handle<Gltf>);
 #[derive(Resource)]
 struct ModelHandle(Handle<Gltf>);
 
-fn load_model(
-    mut commands: Commands,
-    asset_server: Res<AssetServer>,
-    file: Res<ModelFile>,
-    options: Option<Res<CliOptions>>,
-) {
-    let rotation = options
-        .map(|options| options.view.rotation())
-        .unwrap_or(Quat::IDENTITY);
-    commands.spawn((
-        Pivot,
-        Transform::from_rotation(rotation),
-        Visibility::default(),
-    ));
+pub fn load_model(mut commands: Commands, asset_server: Res<AssetServer>, file: Res<ModelFile>) {
+    commands.spawn((Pivot, Transform::IDENTITY, Visibility::default()));
     let handle = asset_server.load(file.0.clone());
     commands.insert_resource(PendingModel(handle.clone()));
     commands.insert_resource(ModelHandle(handle));

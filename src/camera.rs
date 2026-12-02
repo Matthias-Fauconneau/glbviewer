@@ -4,16 +4,19 @@
 use std::f32::consts::FRAC_PI_4;
 
 use bevy::{
-    camera::RenderTarget, image::Image, prelude::*, render::render_resource::TextureFormat,
+    camera::{RenderTarget, ScalingMode},
+    image::Image,
+    prelude::*,
+    render::render_resource::TextureFormat,
 };
 
 use crate::{
-    cli::{CliOptions, RenderSize},
+    cli::{CliOptions, RenderSize, ViewAngle},
     model::ModelBounds,
 };
 
 /// Extra space around the model's bounding sphere when framing it.
-const FRAME_MARGIN: f32 = 1.1;
+const FRAME_MARGIN: f32 = 1.;
 
 /// Vertical field of view (radians) when not zoomed.
 const FOV: f32 = FRAC_PI_4;
@@ -70,21 +73,36 @@ fn spawn_camera(
     mut images: Option<ResMut<Assets<Image>>>,
     options: Option<Res<CliOptions>>,
 ) {
-    let projection = Projection::Perspective(PerspectiveProjection {
-        fov: FOV,
-        ..default()
-    });
-    let transform = Transform::from_xyz(0.0, 0.0, 5.0);
+    let ortho = options.as_ref().is_some_and(|options| options.ortho);
+    let projection = if ortho {
+        Projection::Orthographic(OrthographicProjection::default_3d())
+    } else {
+        Projection::Perspective(PerspectiveProjection {
+            fov: FOV,
+            ..default()
+        })
+    };
+    let rotation = options
+        .as_ref()
+        .map_or_else(ViewAngle::default, |options| options.view)
+        .camera_rotation();
+    let transform =
+        Transform::from_translation(rotation * Vec3::new(0.0, 0.0, 5.0)).with_rotation(rotation);
 
     if let Some(options) = options.filter(|options| options.output.is_some()) {
         let Some(images) = images.as_mut() else {
             error!("offscreen rendering requires Bevy's image assets");
             return;
         };
+        let format = if options.normals {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8UnormSrgb
+        };
         let target = images.add(Image::new_target_texture(
             options.size.width,
             options.size.height,
-            TextureFormat::Rgba8UnormSrgb,
+            format,
             None,
         ));
         commands.insert_resource(CaptureTarget(target.clone()));
@@ -107,20 +125,38 @@ fn spawn_camera(
 /// unzoomed view.
 pub fn frame_model(
     bounds: Res<ModelBounds>,
-    mut transform: Single<&mut Transform, With<Camera3d>>,
+    mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
     options: Option<Res<CliOptions>>,
 ) {
     let size = options.map_or_else(RenderSize::default, |options| options.size);
     let aspect = size.width as f32 / size.height as f32;
     let distance = fit_distance(bounds.radius, FOV, aspect);
-    **transform = Transform::from_xyz(0.0, 0.0, distance).looking_at(Vec3::ZERO, Vec3::Y);
+    let (transform, projection) = &mut *camera;
+    let rotation = transform.rotation;
+    **transform = Transform::from_translation(rotation * Vec3::new(0.0, 0.0, distance))
+        .with_rotation(rotation);
+    if let Projection::Orthographic(orthographic) = &mut **projection {
+        let diameter = 2.0 * bounds.radius * FRAME_MARGIN;
+        orthographic.scaling_mode = ScalingMode::AutoMin {
+            min_width: diameter,
+            min_height: diameter,
+        };
+        orthographic.far = (distance + bounds.radius * 2.0).max(1000.0);
+    }
 }
 
-/// Zooms by narrowing or widening the field of view rather than moving the
-/// camera, so that zooming in can never put the camera inside the model.
+/// Zooms by narrowing the perspective field of view or scaling the
+/// orthographic projection, so that zooming in never moves the camera inside
+/// the model.
 pub fn apply_zoom(zoom: Res<Zoom>, mut projection: Single<&mut Projection, With<Camera3d>>) {
-    if let Projection::Perspective(perspective) = &mut **projection {
-        perspective.fov = zoomed_fov(FOV, zoom.0);
+    match &mut **projection {
+        Projection::Perspective(perspective) => {
+            perspective.fov = zoomed_fov(FOV, zoom.0);
+        }
+        Projection::Orthographic(orthographic) => {
+            orthographic.scale = 1.0 / zoom.0;
+        }
+        _ => {}
     }
 }
 
@@ -205,5 +241,58 @@ mod tests {
             let fov = zoomed_fov(FOV, magnification);
             assert!(fov > 0.0 && fov < std::f32::consts::PI);
         }
+    }
+
+    #[test]
+    fn ortho_frames_model_and_zooms_by_inverse_scale() {
+        use crate::cli::{ModelPath, ViewAngle, ViewControl};
+
+        let mut app = App::new();
+        app.insert_resource(CliOptions {
+            model: ModelPath {
+                dir: ".".into(),
+                file: "model.glb".into(),
+            },
+            output: None,
+            size: RenderSize::default(),
+            view: ViewAngle::default(),
+            light: None,
+            view_control: ViewControl::default(),
+            uv_grid: false,
+            normals: false,
+            ortho: true,
+        })
+        .add_plugins((MinimalPlugins, CameraPlugin));
+
+        app.update();
+        app.insert_resource(ModelBounds { radius: 500.0 });
+        app.update();
+
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(&Transform, &Projection), With<Camera3d>>();
+        let (transform, projection) = query.single(app.world()).unwrap();
+        let Projection::Orthographic(ortho) = projection else {
+            panic!("camera is not orthographic");
+        };
+        let expected_diameter = 2.0 * 500.0 * FRAME_MARGIN;
+        assert!(matches!(
+            ortho.scaling_mode,
+            ScalingMode::AutoMin {
+                min_width,
+                min_height,
+            } if (min_width - expected_diameter).abs() < 1e-4
+                && (min_height - expected_diameter).abs() < 1e-4
+        ));
+        assert!(ortho.far >= transform.translation.z + 500.0);
+        assert_eq!(ortho.scale, 1.0);
+
+        app.world_mut().resource_mut::<Zoom>().zoom_by(4.0);
+        app.update();
+        let (_, projection) = query.single(app.world()).unwrap();
+        let Projection::Orthographic(ortho) = projection else {
+            panic!("camera is not orthographic");
+        };
+        assert!((ortho.scale - 0.25).abs() < 1e-6);
     }
 }

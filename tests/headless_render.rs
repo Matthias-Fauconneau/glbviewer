@@ -65,3 +65,58 @@ fn renders_the_example_cube_to_a_transparent_png() {
 
     std::fs::remove_file(output).unwrap();
 }
+
+/// Exercises `--normals --output` and verifies 16-bit PNG output with world-space normals.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_the_example_cube_normals_to_16bit_png() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let output = std::env::temp_dir().join(format!(
+        "glbviewer-cube-normals-{}-{}.png",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args([
+            "--normals",
+            "--output",
+            output.to_str().unwrap(),
+            "--size",
+            "320x240",
+        ])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let decoded = image::open(&output).unwrap();
+    assert_eq!(decoded.color(), image::ColorType::Rgba16);
+    let image = decoded.to_rgba16();
+    assert_eq!(image.dimensions(), (320, 240));
+
+    // Center pixel hits the cube's +Z face rotated by the node quaternion in examples/cube.gltf.
+    let center = image.get_pixel(160, 120).0;
+    assert_eq!(center[3], 65535);
+    let nx = (f32::from(center[0]) / 65535.0) * 2.0 - 1.0;
+    let ny = (f32::from(center[1]) / 65535.0) * 2.0 - 1.0;
+    let nz = (f32::from(center[2]) / 65535.0) * 2.0 - 1.0;
+    let len = (nx * nx + ny * ny + nz * nz).sqrt();
+    assert!((len - 1.0).abs() < 0.01, "normal is not unit length: {len}");
+    assert!(nx > 0.4 && nz > 0.5, "unexpected center normal: ({nx}, {ny}, {nz})");
+
+    let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
+    assert!(
+        transparent_pixels > 100,
+        "render background is not transparent"
+    );
+
+    std::fs::remove_file(output).unwrap();
+}

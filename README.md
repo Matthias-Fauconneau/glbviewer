@@ -14,8 +14,11 @@ The model is centred and framed automatically, lit by a single shadow-casting
 glbviewer path/to/model.glb
 glbviewer path/to/model.gltf
 glbviewer --view iso path/to/model.glb
+glbviewer --light -45,60 path/to/model.glb
 glbviewer --view-control orbital path/to/model.glb
 glbviewer --uv-grid path/to/model.glb
+glbviewer --normals path/to/model.glb
+glbviewer --ortho path/to/model.glb
 glbviewer --output render.png path/to/model.glb
 glbviewer --output render.png --size 1600x900 --view 45,35 path/to/model.gltf
 glbviewer --output cube.png examples/cube.gltf
@@ -26,10 +29,17 @@ without opening a window; `--size <WIDTHxHEIGHT>` sets its dimensions and
 defaults to `1920x1080`. `--view <VIEW>` sets the initial camera/view
 orientation (for either the interactive window or `--output`): a preset
 (`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`/`isometric`) or
-`<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). `--view-control <MODE>`
+`<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). `--light <YAW,PITCH>`
+sets the directional sun angle in degrees in scene space (using the same
+`<yaw>,<pitch>` conventions pointing toward the light source, so it rotates with
+the model rather than staying fixed to the view). `--view-control <MODE>`
 sets how mouse-dragging rotates the model (`turntable`, the default, or
 `orbital`). `--uv-grid` starts
 in UV test/debug grid mode, replacing model textures with a generated UV grid.
+`--normals` renders world-space surface normals (mapped from `[-1, 1]` to
+`[0, 1]`; with `--output`, saved as a 16-bit PNG).
+`--ortho` uses an orthographic projection instead of the default perspective
+camera.
 Saved renders have a
 transparent background. Existing output files are not overwritten. Options can
 appear before or after the model path. A `.gltf` file can reference external
@@ -76,6 +86,7 @@ glbviewer --view -30,45 path/to/model.glb
 | Backspace                          | Reset the zoom                          |
 | T                                  | Toggle turntable / orbital view control |
 | U                                  | Toggle UV test/debug grid mode          |
+| N                                  | Toggle world-space surface normals mode |
 
 Only the first scene in the file (`Scene0`) is shown.
 

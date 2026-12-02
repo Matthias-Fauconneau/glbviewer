@@ -23,10 +23,14 @@ opt-level = 1
 [profile.dev.package."*"]
 opt-level = 3
 
-# Release builds as recommended by Bevy: optimise across the whole crate graph
-# for a faster, smaller binary at the cost of longer build times.
+# Local release builds: fast compilation without whole-graph LTO.
 [profile.release]
 opt-level = 3
+strip = "debuginfo"
+
+# Distribution builds as recommended by Bevy: optimise across the whole crate
+# graph for a faster, smaller binary at the cost of longer build times.
+[profile.dist]
+inherits = "release"
 codegen-units = 1
 lto = "thin"
-strip = "debuginfo"

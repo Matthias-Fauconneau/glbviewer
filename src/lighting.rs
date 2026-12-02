@@ -5,7 +5,11 @@ use bevy::{
     prelude::*,
 };
 
-use crate::{camera, model::ModelBounds};
+use crate::{
+    camera,
+    cli::CliOptions,
+    model::ModelBounds,
+};
 
 pub struct LightingPlugin;
 
@@ -26,17 +30,24 @@ impl Plugin for LightingPlugin {
     }
 }
 
-/// The sun: high and off to one side. It stays fixed while the model rotates
-/// beneath it.
-fn spawn_sun(mut commands: Commands) {
-    commands.spawn((
-        DirectionalLight {
-            illuminance: lux::AMBIENT_DAYLIGHT,
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::from_xyz(2.0, 4.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
-    ));
+/// The sun: when `--light` is given, shines from that angle in world/scene
+/// space. Otherwise it defaults to high and off to one side in world space,
+/// staying fixed while the camera orbits around the model.
+fn spawn_sun(mut commands: Commands, options: Option<Res<CliOptions>>) {
+    let sun = DirectionalLight {
+        illuminance: lux::AMBIENT_DAYLIGHT,
+        shadow_maps_enabled: true,
+        ..default()
+    };
+
+    if let Some(light) = options.and_then(|options| options.light) {
+        commands.spawn((sun, Transform::from_rotation(light.rotation())));
+    } else {
+        commands.spawn((
+            sun,
+            Transform::from_xyz(2.0, 4.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
+        ));
+    }
 }
 
 /// The default shadow cascades are sized for large outdoor scenes; fit a
@@ -61,4 +72,67 @@ pub fn fit_shadows(
         }
         .build(),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cli::{LightAngle, ModelPath, RenderSize, ViewAngle, ViewControl};
+
+    #[test]
+    fn spawn_sun_uses_light_option_in_world_space() {
+        let mut app = App::new();
+        let view = ViewAngle {
+            yaw_deg: 180.0,
+            pitch_deg: 0.0,
+        };
+        let light = LightAngle {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+        };
+        app.insert_resource(CliOptions {
+            model: ModelPath {
+                dir: ".".into(),
+                file: "model.glb".into(),
+            },
+            output: None,
+            size: RenderSize::default(),
+            view,
+            light: Some(light),
+            view_control: ViewControl::default(),
+            uv_grid: false,
+            normals: false,
+            ortho: false,
+        })
+        .add_plugins(TransformPlugin)
+        .add_systems(Startup, spawn_sun);
+
+        app.update();
+
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(Option<&ChildOf>, &Transform), With<DirectionalLight>>();
+        let (child_of, transform) = query.single(app.world()).unwrap();
+        assert!(child_of.is_none());
+        // Front light (0, 0) shines from +Z toward -Z in world space, regardless of --view.
+        assert!(transform.forward().as_vec3().abs_diff_eq(Vec3::NEG_Z, 1e-5));
+    }
+
+    #[test]
+    fn spawn_sun_defaults_to_world_space_without_light_option() {
+        let mut app = App::new();
+        app.add_systems(Startup, spawn_sun);
+
+        app.update();
+
+        let mut query = app
+            .world_mut()
+            .query_filtered::<(Option<&ChildOf>, &Transform), With<DirectionalLight>>();
+        let (child_of, transform) = query.single(app.world()).unwrap();
+        assert!(child_of.is_none());
+        let expected = Transform::from_xyz(2.0, 4.0, 3.0)
+            .looking_at(Vec3::ZERO, Vec3::Y)
+            .forward();
+        assert!(transform.forward().as_vec3().abs_diff_eq(expected.as_vec3(), 1e-5));
+    }
 }

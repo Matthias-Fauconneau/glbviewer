@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--view-control <turntable|orbital>] [--uv-grid] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--ortho] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,10 +47,30 @@ impl ViewAngle {
         pitch_deg: 35.264_39,
     };
 
-    /// Rotation applied to the model pivot to present this view to the `+Z` camera.
+    /// Rotation applied to the orbiting camera around the origin so it views
+    /// the model from this direction.
+    pub fn camera_rotation(self) -> Quat {
+        Quat::from_rotation_y(self.yaw_deg.to_radians())
+            * Quat::from_rotation_x(-self.pitch_deg.to_radians())
+    }
+}
+
+/// Directional light orientation in scene space, expressed as yaw and pitch
+/// angles in degrees pointing toward the light source (matching [`ViewAngle`]
+/// conventions).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightAngle {
+    /// Horizontal angle in degrees (`0` = front/+Z, `90` = right/+X, `-90` = left/-X, `180` = back/-Z).
+    pub yaw_deg: f32,
+    /// Vertical elevation angle in degrees (`0` = level, `90` = top/+Y, `-90` = bottom/-Y).
+    pub pitch_deg: f32,
+}
+
+impl LightAngle {
+    /// Rotation for a directional light shining from this angle toward the origin.
     pub fn rotation(self) -> Quat {
-        Quat::from_rotation_x(self.pitch_deg.to_radians())
-            * Quat::from_rotation_y(-self.yaw_deg.to_radians())
+        Quat::from_rotation_y(self.yaw_deg.to_radians())
+            * Quat::from_rotation_x(-self.pitch_deg.to_radians())
     }
 }
 
@@ -71,8 +91,11 @@ pub struct CliOptions {
     pub output: Option<PathBuf>,
     pub size: RenderSize,
     pub view: ViewAngle,
+    pub light: Option<LightAngle>,
     pub view_control: ViewControl,
     pub uv_grid: bool,
+    pub normals: bool,
+    pub ortho: bool,
 }
 
 #[derive(Debug)]
@@ -125,8 +148,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut output = None;
     let mut size = None;
     let mut view = None;
+    let mut light = None;
     let mut view_control = None;
     let mut uv_grid = false;
+    let mut normals = false;
+    let mut ortho = false;
     let mut options_ended = false;
 
     while let Some(arg) = args.next() {
@@ -176,6 +202,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--light" {
+            if light.is_some() {
+                return Err(CliError::Usage);
+            }
+            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
+                return Err(CliError::Usage);
+            };
+            light = Some(parse_light(&value).ok_or(CliError::Usage)?);
+            continue;
+        }
+
         if !options_ended && arg == "--view-control" {
             if view_control.is_some() {
                 return Err(CliError::Usage);
@@ -195,6 +232,22 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--normals" {
+            if normals {
+                return Err(CliError::Usage);
+            }
+            normals = true;
+            continue;
+        }
+
+        if !options_ended && arg == "--ortho" {
+            if ortho {
+                return Err(CliError::Usage);
+            }
+            ortho = true;
+            continue;
+        }
+
         if !options_ended && arg.to_string_lossy().starts_with('-') {
             return Err(CliError::Usage);
         }
@@ -204,7 +257,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     }
 
     let model = model.ok_or(CliError::Usage)?;
-    if size.is_some() && output.is_none() {
+    if (size.is_some() && output.is_none()) || (uv_grid && normals) {
         return Err(CliError::Usage);
     }
 
@@ -214,8 +267,11 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         output,
         size: size.unwrap_or_default(),
         view: view.unwrap_or_default(),
+        light,
         view_control: view_control.unwrap_or_default(),
         uv_grid,
+        normals,
+        ortho,
     })
 }
 
@@ -247,13 +303,22 @@ fn parse_view(value: &str) -> Option<ViewAngle> {
         }),
         "iso" | "isometric" => Some(ViewAngle::ISOMETRIC),
         _ => {
-            let (yaw, pitch) = value.split_once(',')?;
-            let yaw_deg: f32 = yaw.trim().parse().ok()?;
-            let pitch_deg: f32 = pitch.trim().parse().ok()?;
-            (yaw_deg.is_finite() && pitch_deg.is_finite())
-                .then_some(ViewAngle { yaw_deg, pitch_deg })
+            let (yaw_deg, pitch_deg) = parse_yaw_pitch(value)?;
+            Some(ViewAngle { yaw_deg, pitch_deg })
         }
     }
+}
+
+fn parse_light(value: &str) -> Option<LightAngle> {
+    let (yaw_deg, pitch_deg) = parse_yaw_pitch(value)?;
+    Some(LightAngle { yaw_deg, pitch_deg })
+}
+
+fn parse_yaw_pitch(value: &str) -> Option<(f32, f32)> {
+    let (yaw, pitch) = value.split_once(',')?;
+    let yaw_deg: f32 = yaw.trim().parse().ok()?;
+    let pitch_deg: f32 = pitch.trim().parse().ok()?;
+    (yaw_deg.is_finite() && pitch_deg.is_finite()).then_some((yaw_deg, pitch_deg))
 }
 
 fn parse_view_control(value: &str) -> Option<ViewControl> {
@@ -386,8 +451,11 @@ mod tests {
         assert_eq!(options.output, None);
         assert_eq!(options.size, RenderSize::default());
         assert_eq!(options.view, ViewAngle::default());
+        assert_eq!(options.light, None);
         assert_eq!(options.view_control, ViewControl::Turntable);
         assert!(!options.uv_grid);
+        assert!(!options.normals);
+        assert!(!options.ortho);
     }
 
     #[test]
@@ -451,6 +519,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_normals_and_rejects_duplicate_or_with_uv_grid() {
+        let model = valid_model().into_os_string();
+        let options = parse([OsString::from("--normals"), model.clone()]).unwrap();
+        assert!(options.normals);
+
+        let options_after = parse([model.clone(), OsString::from("--normals")]).unwrap();
+        assert!(options_after.normals);
+
+        assert!(matches!(
+            parse([
+                OsString::from("--normals"),
+                OsString::from("--normals"),
+                model.clone(),
+            ]),
+            Err(CliError::Usage)
+        ));
+
+        assert!(matches!(
+            parse([
+                OsString::from("--uv-grid"),
+                OsString::from("--normals"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
+    }
+
+    #[test]
+    fn parses_ortho_and_rejects_duplicate() {
+        let model = valid_model().into_os_string();
+        let options = parse([OsString::from("--ortho"), model.clone()]).unwrap();
+        assert!(options.ortho);
+
+        let options_after = parse([model.clone(), OsString::from("--ortho")]).unwrap();
+        assert!(options_after.ortho);
+
+        assert!(matches!(
+            parse([
+                OsString::from("--ortho"),
+                OsString::from("--ortho"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
+    }
+
+    #[test]
     fn parses_named_and_numeric_views_with_or_without_output() {
         let model = valid_model().into_os_string();
 
@@ -493,17 +608,17 @@ mod tests {
     }
 
     #[test]
-    fn view_rotation_faces_expected_direction() {
-        let front = ViewAngle::default().rotation();
+    fn view_camera_rotation_places_camera_in_expected_direction() {
+        let front = ViewAngle::default().camera_rotation();
         assert!(front.abs_diff_eq(Quat::IDENTITY, 1e-6));
 
-        // Right view (yaw +90°): model's +X axis should face the camera (+Z).
-        let right = parse_view("right").unwrap().rotation();
-        assert!((right * bevy::prelude::Vec3::X).abs_diff_eq(bevy::prelude::Vec3::Z, 1e-5));
+        // Right view (yaw +90°): camera sits on +X looking toward the origin.
+        let right = parse_view("right").unwrap().camera_rotation();
+        assert!((right * bevy::prelude::Vec3::Z).abs_diff_eq(bevy::prelude::Vec3::X, 1e-5));
 
-        // Top view (pitch +90°): model's +Y axis should face the camera (+Z).
-        let top = parse_view("top").unwrap().rotation();
-        assert!((top * bevy::prelude::Vec3::Y).abs_diff_eq(bevy::prelude::Vec3::Z, 1e-5));
+        // Top view (pitch +90°): camera sits on +Y looking down toward the origin.
+        let top = parse_view("top").unwrap().camera_rotation();
+        assert!((top * bevy::prelude::Vec3::Z).abs_diff_eq(bevy::prelude::Vec3::Y, 1e-5));
     }
 
     #[test]
@@ -533,6 +648,81 @@ mod tests {
             ]),
             Err(CliError::Usage)
         ));
+    }
+
+    #[test]
+    fn parses_light_angles_and_rejects_invalid_or_duplicate() {
+        let model = valid_model().into_os_string();
+
+        let front = parse([
+            OsString::from("--light"),
+            OsString::from("0,0"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            front.light,
+            Some(LightAngle {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0
+            })
+        );
+
+        let custom = parse([
+            model.clone(),
+            OsString::from("--light"),
+            OsString::from("-45, 30.5"),
+        ])
+        .unwrap();
+        assert_eq!(
+            custom.light,
+            Some(LightAngle {
+                yaw_deg: -45.0,
+                pitch_deg: 30.5
+            })
+        );
+
+        for bad in ["", "45", "45,NaN", "inf,10", "1,2,3", "top"] {
+            assert!(
+                matches!(
+                    parse([
+                        OsString::from("--light"),
+                        OsString::from(bad),
+                        model.clone(),
+                    ]),
+                    Err(CliError::Usage)
+                ),
+                "expected usage error for --light {bad}"
+            );
+        }
+
+        assert!(matches!(
+            parse([
+                OsString::from("--light"),
+                OsString::from("0,0"),
+                OsString::from("--light"),
+                OsString::from("45,45"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
+    }
+
+    #[test]
+    fn light_rotation_shines_from_expected_direction() {
+        use bevy::prelude::{Transform, Vec3};
+
+        // Front (0, 0): shines from +Z toward -Z.
+        let front = Transform::from_rotation(parse_light("0,0").unwrap().rotation()).forward();
+        assert!(front.as_vec3().abs_diff_eq(Vec3::NEG_Z, 1e-5));
+
+        // Right (90, 0): shines from +X toward -X.
+        let right = Transform::from_rotation(parse_light("90,0").unwrap().rotation()).forward();
+        assert!(right.as_vec3().abs_diff_eq(Vec3::NEG_X, 1e-5));
+
+        // Top (0, 90): shines straight down from +Y toward -Y.
+        let top = Transform::from_rotation(parse_light("0,90").unwrap().rotation()).forward();
+        assert!(top.as_vec3().abs_diff_eq(Vec3::NEG_Y, 1e-5));
     }
 
     #[test]

@@ -7,6 +7,7 @@ mod cli;
 mod controls;
 mod lighting;
 mod model;
+mod normals;
 mod render;
 mod texture_ext;
 mod uv_grid;
@@ -93,6 +94,7 @@ fn main() -> AppExit {
         camera::CameraPlugin,
         lighting::LightingPlugin,
         controls::ControlsPlugin,
+        normals::NormalsPlugin,
         uv_grid::UvGridPlugin,
     ));
     app.run()

@@ -10,7 +10,7 @@ use bevy::{
 use crate::{
     camera::{self, Zoom},
     cli::{CliOptions, ViewControl},
-    model::Pivot,
+    normals::NormalsMode,
     uv_grid::UvGridMode,
 };
 
@@ -35,16 +35,17 @@ impl Plugin for ControlsPlugin {
                 Update,
                 (
                     toggle_view_control,
-                    rotate_model.after(toggle_view_control),
+                    orbit_camera.after(toggle_view_control),
                     zoom_view.before(camera::apply_zoom),
                     toggle_uv_grid,
+                    toggle_normals,
                 ),
             );
     }
 }
 
-/// Yaw and pitch angles (radians) used in turntable mode so the model's
-/// vertical axis never rolls.
+/// Yaw and pitch angles (radians) used in turntable mode so the camera's
+/// horizon never rolls.
 #[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
 struct TurntableAngles {
     yaw: f32,
@@ -53,14 +54,14 @@ struct TurntableAngles {
 
 impl TurntableAngles {
     fn rotation(self) -> Quat {
-        Quat::from_rotation_x(self.pitch) * Quat::from_rotation_y(self.yaw)
+        Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(-self.pitch)
     }
 
     fn from_rotation(rotation: Quat) -> Self {
-        let (pitch, yaw, _) = rotation.to_euler(EulerRot::XYZ);
+        let (yaw, neg_pitch, _) = rotation.to_euler(EulerRot::YXZ);
         Self {
             yaw,
-            pitch: pitch.clamp(-FRAC_PI_2, FRAC_PI_2),
+            pitch: (-neg_pitch).clamp(-FRAC_PI_2, FRAC_PI_2),
         }
     }
 }
@@ -74,7 +75,7 @@ fn init_controls(
         return;
     };
     *view_control = options.view_control;
-    turntable.yaw = -options.view.yaw_deg.to_radians();
+    turntable.yaw = options.view.yaw_deg.to_radians();
     turntable.pitch = options
         .view
         .pitch_deg
@@ -82,34 +83,36 @@ fn init_controls(
         .clamp(-FRAC_PI_2, FRAC_PI_2);
 }
 
-/// Left-drag rotates the model using the active [`ViewControl`] mode:
-/// - Turntable (default): horizontal motion spins around the model's vertical
+/// Left-drag orbits the camera around the origin using the active [`ViewControl`] mode:
+/// - Turntable (default): horizontal motion orbits around the world vertical
 ///   axis (yaw) and vertical motion tilts around the camera's horizontal axis
-///   (pitch, clamped to ±90°), keeping the vertical axis upright without roll.
-/// - Orbital: both horizontal and vertical motion rotate around the world Y
-///   and X axes relative to the current orientation.
-fn rotate_model(
+///   (pitch, clamped to ±90°), keeping the horizon level without roll.
+/// - Orbital: both horizontal and vertical motion orbit around the camera's
+///   local Y and X axes relative to the current orientation.
+fn orbit_camera(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     view_control: Res<ViewControl>,
     mut turntable: ResMut<TurntableAngles>,
-    mut pivot: Single<&mut Transform, With<Pivot>>,
+    mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
     if !buttons.pressed(MouseButton::Left) || motion.delta == Vec2::ZERO {
         return;
     }
     let delta = motion.delta * ROTATE_SPEED;
-    match *view_control {
+    let rotation = match *view_control {
         ViewControl::Turntable => {
-            turntable.yaw += delta.x;
+            turntable.yaw -= delta.x;
             turntable.pitch = (turntable.pitch + delta.y).clamp(-FRAC_PI_2, FRAC_PI_2);
-            pivot.rotation = turntable.rotation();
+            turntable.rotation()
         }
         ViewControl::Orbital => {
-            pivot.rotation =
-                Quat::from_rotation_y(delta.x) * Quat::from_rotation_x(delta.y) * pivot.rotation;
+            camera.rotation * Quat::from_rotation_x(-delta.y) * Quat::from_rotation_y(-delta.x)
         }
-    }
+    };
+    let distance = camera.translation.length();
+    camera.rotation = rotation;
+    camera.translation = rotation * Vec3::new(0.0, 0.0, distance);
 }
 
 /// Scrolling up zooms in and scrolling down zooms out; Backspace resets the
@@ -135,11 +138,38 @@ fn zoom_view(
 }
 
 /// Pressing U toggles the UV test/debug grid mode.
-fn toggle_uv_grid(keys: Res<ButtonInput<KeyCode>>, uv_grid: Option<ResMut<UvGridMode>>) {
+fn toggle_uv_grid(
+    keys: Res<ButtonInput<KeyCode>>,
+    uv_grid: Option<ResMut<UvGridMode>>,
+    normals: Option<ResMut<NormalsMode>>,
+) {
     if keys.just_pressed(KeyCode::KeyU)
         && let Some(mut uv_grid) = uv_grid
     {
         uv_grid.toggle();
+        if uv_grid.enabled
+            && let Some(mut normals) = normals
+        {
+            normals.enabled = false;
+        }
+    }
+}
+
+/// Pressing N toggles the world-space surface normals mode.
+fn toggle_normals(
+    keys: Res<ButtonInput<KeyCode>>,
+    normals: Option<ResMut<NormalsMode>>,
+    uv_grid: Option<ResMut<UvGridMode>>,
+) {
+    if keys.just_pressed(KeyCode::KeyN)
+        && let Some(mut normals) = normals
+    {
+        normals.toggle();
+        if normals.enabled
+            && let Some(mut uv_grid) = uv_grid
+        {
+            uv_grid.enabled = false;
+        }
     }
 }
 
@@ -148,7 +178,7 @@ fn toggle_view_control(
     keys: Res<ButtonInput<KeyCode>>,
     mut view_control: ResMut<ViewControl>,
     mut turntable: ResMut<TurntableAngles>,
-    mut pivot: Option<Single<&mut Transform, With<Pivot>>>,
+    mut camera: Option<Single<&mut Transform, With<Camera3d>>>,
 ) {
     if !keys.just_pressed(KeyCode::KeyT) {
         return;
@@ -156,9 +186,12 @@ fn toggle_view_control(
     *view_control = match *view_control {
         ViewControl::Turntable => ViewControl::Orbital,
         ViewControl::Orbital => {
-            if let Some(pivot) = pivot.as_deref_mut() {
-                *turntable = TurntableAngles::from_rotation(pivot.rotation);
-                pivot.rotation = turntable.rotation();
+            if let Some(camera) = camera.as_deref_mut() {
+                *turntable = TurntableAngles::from_rotation(camera.rotation);
+                let rotation = turntable.rotation();
+                let distance = camera.translation.length();
+                camera.rotation = rotation;
+                camera.translation = rotation * Vec3::new(0.0, 0.0, distance);
             }
             ViewControl::Turntable
         }
@@ -311,6 +344,47 @@ mod tests {
         assert!(!app.world().resource::<UvGridMode>().enabled);
     }
 
+    #[test]
+    fn n_key_toggles_normals_mode_and_disables_uv_grid() {
+        let mut app = app();
+        app.init_resource::<NormalsMode>()
+            .init_resource::<UvGridMode>();
+        app.world_mut().resource_mut::<UvGridMode>().enabled = true;
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyN,
+            logical_key: Key::Character("n".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(app.world().resource::<NormalsMode>().enabled);
+        assert!(!app.world().resource::<UvGridMode>().enabled);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyN,
+            logical_key: Key::Character("n".into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyN,
+            logical_key: Key::Character("n".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(!app.world().resource::<NormalsMode>().enabled);
+    }
+
     fn drag_left(app: &mut App, delta: Vec2) {
         app.world_mut().write_message(MouseButtonInput {
             button: MouseButton::Left,
@@ -342,27 +416,26 @@ mod tests {
         app.update();
     }
 
-    fn pivot_rotation(app: &mut App) -> Quat {
-        let mut query = app.world_mut().query_filtered::<&Transform, With<Pivot>>();
+    fn camera_rotation(app: &mut App) -> Quat {
+        let mut query = app.world_mut().query_filtered::<&Transform, With<Camera3d>>();
         query.single(app.world()).unwrap().rotation
     }
 
     #[test]
-    fn turntable_is_default_and_keeps_vertical_axis_upright() {
+    fn turntable_is_default_and_keeps_horizon_level() {
         let mut app = app();
         assert_eq!(
             *app.world().resource::<ViewControl>(),
             ViewControl::Turntable
         );
-        app.world_mut().spawn((Pivot, Transform::IDENTITY));
 
         // Pitch down 45 deg, then yaw right 90 deg.
         drag_left(&mut app, Vec2::new(0.0, FRAC_PI_4 / ROTATE_SPEED));
         drag_left(&mut app, Vec2::new(FRAC_PI_2 / ROTATE_SPEED, 0.0));
 
-        let rot = pivot_rotation(&mut app);
-        let up = rot * Vec3::Y;
-        assert!(up.x.abs() < 1e-5, "expected no roll, got up={up:?}");
+        let rot = camera_rotation(&mut app);
+        let right = rot * Vec3::X;
+        assert!(right.y.abs() < 1e-5, "expected no roll, got right={right:?}");
 
         // Pitch is clamped to [-PI/2, PI/2].
         drag_left(&mut app, Vec2::new(0.0, 10.0 / ROTATE_SPEED));
@@ -370,21 +443,20 @@ mod tests {
     }
 
     #[test]
-    fn orbital_mode_rotates_around_world_axes_and_t_key_toggles() {
+    fn orbital_mode_rotates_around_camera_axes_and_t_key_toggles() {
         let mut app = app();
-        app.world_mut().spawn((Pivot, Transform::IDENTITY));
 
         press_key(&mut app, KeyCode::KeyT, "t");
         assert_eq!(*app.world().resource::<ViewControl>(), ViewControl::Orbital);
 
-        // Pitch 45 deg then yaw 90 deg around world axes tilts the local Y axis sideways.
+        // Pitch 45 deg then yaw 90 deg around camera axes rolls the camera's right axis.
         drag_left(&mut app, Vec2::new(0.0, FRAC_PI_4 / ROTATE_SPEED));
         drag_left(&mut app, Vec2::new(FRAC_PI_2 / ROTATE_SPEED, 0.0));
 
-        let orbital_up = pivot_rotation(&mut app) * Vec3::Y;
+        let orbital_right = camera_rotation(&mut app) * Vec3::X;
         assert!(
-            orbital_up.x.abs() > 0.5,
-            "expected orbital rotation to tilt local Y into X, got {orbital_up:?}"
+            orbital_right.y.abs() > 0.5,
+            "expected orbital rotation to roll camera right into Y, got {orbital_right:?}"
         );
 
         // Toggling back to turntable removes roll.
@@ -393,10 +465,65 @@ mod tests {
             *app.world().resource::<ViewControl>(),
             ViewControl::Turntable
         );
-        let turntable_up = pivot_rotation(&mut app) * Vec3::Y;
+        let turntable_right = camera_rotation(&mut app) * Vec3::X;
         assert!(
-            turntable_up.x.abs() < 1e-5,
-            "expected turntable toggle to clear roll, got {turntable_up:?}"
+            turntable_right.y.abs() < 1e-5,
+            "expected turntable toggle to clear roll, got {turntable_right:?}"
         );
+    }
+
+    #[test]
+    fn ortho_wheel_zooms_and_backspace_resets() {
+        use crate::cli::{ModelPath, RenderSize, ViewAngle};
+
+        let mut app = App::new();
+        app.insert_resource(CliOptions {
+            model: ModelPath {
+                dir: ".".into(),
+                file: "model.glb".into(),
+            },
+            output: None,
+            size: RenderSize::default(),
+            view: ViewAngle::default(),
+            light: None,
+            view_control: ViewControl::default(),
+            uv_grid: false,
+            normals: false,
+            ortho: true,
+        })
+        .add_plugins((
+            MinimalPlugins,
+            InputPlugin,
+            camera::CameraPlugin,
+            ControlsPlugin,
+        ));
+        app.update();
+
+        let ortho_scale = |app: &mut App| -> f32 {
+            let mut camera = app
+                .world_mut()
+                .query_filtered::<&Projection, With<Camera3d>>();
+            let Projection::Orthographic(ortho) = camera.single(app.world()).unwrap() else {
+                panic!("camera is not orthographic");
+            };
+            ortho.scale
+        };
+
+        assert_eq!(ortho_scale(&mut app), 1.0);
+
+        scroll(&mut app, MouseScrollUnit::Line, 1.0);
+        app.update();
+        assert!((ortho_scale(&mut app) - 1.0 / ZOOM_PER_LINE).abs() < 1e-5);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Backspace,
+            logical_key: Key::Backspace,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!((ortho_scale(&mut app) - 1.0).abs() < 1e-5);
     }
 }

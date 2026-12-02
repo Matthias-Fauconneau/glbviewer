@@ -14,7 +14,7 @@ use bevy::{
     prelude::*,
     render::{
         Render, RenderApp, RenderSystems,
-        render_resource::PipelineCache,
+        render_resource::{PipelineCache, TextureFormat},
         view::window::screenshot::{Screenshot, ScreenshotCaptured},
     },
 };
@@ -24,6 +24,7 @@ use crate::{
     cli::CliOptions,
     lighting,
     model::{ModelAssetsLoaded, ModelBounds},
+    normals::NormalsSyncSet,
 };
 
 pub struct CapturePlugin;
@@ -35,7 +36,8 @@ impl Plugin for CapturePlugin {
             Update,
             request_capture
                 .after(camera::frame_model)
-                .after(lighting::fit_shadows),
+                .after(lighting::fit_shadows)
+                .after(NormalsSyncSet),
         );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -115,7 +117,11 @@ fn request_capture(
 }
 
 fn save_png(image: &Image, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let dynamic = image.clone().try_into_dynamic()?;
+    let dynamic = if image.texture_descriptor.format == TextureFormat::Rgba16Float {
+        rgba16float_to_dynamic(image)?
+    } else {
+        image.clone().try_into_dynamic()?
+    };
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(err) = dynamic.write_to(&mut file, image::ImageFormat::Png) {
         drop(file);
@@ -123,6 +129,65 @@ fn save_png(image: &Image, path: &Path) -> Result<(), Box<dyn std::error::Error>
         return Err(Box::new(err));
     }
     Ok(())
+}
+
+fn rgba16float_to_dynamic(image: &Image) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    let width = image.width();
+    let height = image.height();
+    let data = image
+        .data
+        .as_deref()
+        .ok_or("captured image has no pixel data")?;
+    let expected_bytes = (width as usize) * (height as usize) * 8;
+    if data.len() != expected_bytes {
+        return Err(format!(
+            "unexpected Rgba16Float byte length: got {}, expected {expected_bytes}",
+            data.len()
+        )
+        .into());
+    }
+    let mut pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for chunk in data.chunks_exact(2) {
+        let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let value = f16_to_f32(bits);
+        let normalized = if value.is_nan() {
+            0.0
+        } else {
+            value.clamp(0.0, 1.0)
+        };
+        pixels.push((normalized * 65535.0).round() as u16);
+    }
+    let buffer =
+        image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(width, height, pixels)
+            .ok_or("failed to build 16-bit RGBA image buffer")?;
+    Ok(image::DynamicImage::ImageRgba16(buffer))
+}
+
+fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from((bits >> 15) & 1);
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let frac = u32::from(bits & 0x3ff);
+
+    if exp == 0 {
+        if frac == 0 {
+            f32::from_bits(sign << 31)
+        } else {
+            let value = (frac as f32) * (1.0 / (16384.0 * 1024.0));
+            if sign != 0 { -value } else { value }
+        }
+    } else if exp == 0x1f {
+        if frac == 0 {
+            if sign != 0 {
+                f32::NEG_INFINITY
+            } else {
+                f32::INFINITY
+            }
+        } else {
+            f32::NAN
+        }
+    } else {
+        f32::from_bits((sign << 31) | ((exp + 112) << 23) | (frac << 13))
+    }
 }
 
 #[cfg(test)]
@@ -157,6 +222,31 @@ mod tests {
     }
 
     #[test]
+    fn saves_16bit_png_from_rgba16float() {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "glbviewer-16bit-{}-{}.png",
+            std::process::id(),
+            now.as_nanos()
+        ));
+        let mut image = Image::new_target_texture(1, 1, TextureFormat::Rgba16Float, None);
+        // f16 values: 0.0 (0x0000), 0.5 (0x3800), 1.0 (0x3C00), 1.0 (0x3C00)
+        let bytes: Vec<u8> = [0x0000u16, 0x3800u16, 0x3C00u16, 0x3C00u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        image.data.as_mut().unwrap().copy_from_slice(&bytes);
+
+        save_png(&image, &path).unwrap();
+        let decoded = image::open(&path).unwrap();
+        assert_eq!(decoded.color(), image::ColorType::Rgba16);
+        let rgba16 = decoded.to_rgba16();
+        assert_eq!(rgba16.get_pixel(0, 0).0, [0, 32768, 65535, 65535]);
+
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn capture_waits_for_assets_bounds_and_pipelines() {
         use std::path::PathBuf;
 
@@ -173,8 +263,11 @@ mod tests {
                 output: Some(PathBuf::from("out.png")),
                 size: RenderSize::default(),
                 view: ViewAngle::default(),
+                light: None,
                 view_control: ViewControl::default(),
                 uv_grid: false,
+                normals: false,
+                ortho: false,
             })
             .add_plugins(CapturePlugin);
 
