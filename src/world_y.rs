@@ -10,7 +10,7 @@ use bevy::{
     shader::ShaderRef,
 };
 
-use crate::cli::CliOptions;
+use crate::cli::RenderMode;
 
 const WORLD_Y_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("4d9b2c1e-7a3f-48b0-a1e5-9c2d6f8b3e1a");
@@ -43,26 +43,13 @@ impl Plugin for WorldYPlugin {
             );
         }
 
-        app.init_resource::<WorldYMode>()
+        app.init_resource::<RenderMode>()
             .add_plugins(MaterialPlugin::<WorldYMaterial>::default())
             .add_systems(Startup, init_world_y)
             .add_systems(
                 Update,
                 (sync_world_y_materials, sync_world_y_tonemapping).in_set(WorldYSyncSet),
             );
-    }
-}
-
-/// Whether the model is currently rendered with raw world-space Y height
-/// (clamped to `[0, 1]`) instead of its PBR materials.
-#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct WorldYMode {
-    pub enabled: bool,
-}
-
-impl WorldYMode {
-    pub fn toggle(&mut self) {
-        self.enabled = !self.enabled;
     }
 }
 
@@ -122,14 +109,8 @@ impl Material for WorldYMaterial {
 
 fn init_world_y(
     mut commands: Commands,
-    options: Option<Res<CliOptions>>,
-    mut mode: ResMut<WorldYMode>,
     mut materials: Option<ResMut<Assets<WorldYMaterial>>>,
 ) {
-    if options.is_some_and(|options| options.world_y) {
-        mode.enabled = true;
-    }
-
     let Some(materials) = materials.as_mut() else {
         return;
     };
@@ -145,13 +126,13 @@ fn init_world_y(
 
 fn sync_world_y_materials(
     mut commands: Commands,
-    mode: Res<WorldYMode>,
+    mode: Res<RenderMode>,
     world_y_materials: Option<Res<WorldYMaterials>>,
     standard_materials: Option<Res<Assets<StandardMaterial>>>,
     unswapped: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Without<OriginalStandardMaterial>>,
     swapped: Query<(Entity, &OriginalStandardMaterial)>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::WorldY {
         let (Some(world_y_materials), Some(standard_materials)) =
             (world_y_materials, standard_materials)
         else {
@@ -186,11 +167,11 @@ fn sync_world_y_materials(
 
 fn sync_world_y_tonemapping(
     mut commands: Commands,
-    mode: Res<WorldYMode>,
+    mode: Res<RenderMode>,
     mut active: Query<(Entity, &mut Tonemapping), (With<Camera3d>, Without<OriginalTonemapping>)>,
     mut saved: Query<(Entity, &mut Tonemapping, &OriginalTonemapping), With<Camera3d>>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::WorldY {
         for (entity, mut tonemapping) in &mut active {
             let orig = *tonemapping;
             *tonemapping = Tonemapping::None;
@@ -216,7 +197,7 @@ mod tests {
             .init_asset::<StandardMaterial>()
             .init_asset::<WorldYMaterial>();
 
-        app.init_resource::<WorldYMode>()
+        app.init_resource::<RenderMode>()
             .add_systems(Startup, init_world_y)
             .add_systems(
                 Update,
@@ -245,12 +226,12 @@ mod tests {
             orig_handle
         );
 
-        app.world_mut().resource_mut::<WorldYMode>().enabled = true;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::WorldY;
         app.update();
         assert!(app.world().get::<MeshMaterial3d<WorldYMaterial>>(entity).is_some());
         assert!(app.world().get::<MeshMaterial3d<StandardMaterial>>(entity).is_none());
 
-        app.world_mut().resource_mut::<WorldYMode>().enabled = false;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Lit;
         app.update();
         assert_eq!(
             app.world()

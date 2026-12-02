@@ -9,7 +9,7 @@ use bevy::{
     render::render_resource::{Extent3d, TextureDimension, TextureFormat},
 };
 
-use crate::cli::CliOptions;
+use crate::cli::RenderMode;
 
 const GRID_SIZE: u32 = 512;
 const MAJOR_CELLS: u32 = 8;
@@ -19,22 +19,9 @@ pub struct UvGridPlugin;
 
 impl Plugin for UvGridPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<UvGridMode>()
+        app.init_resource::<RenderMode>()
             .add_systems(Startup, init_uv_grid)
             .add_systems(Update, sync_uv_grid_materials);
-    }
-}
-
-/// Whether the model is currently shown with the UV test/debug grid instead of
-/// its own textures.
-#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct UvGridMode {
-    pub enabled: bool,
-}
-
-impl UvGridMode {
-    pub fn toggle(&mut self) {
-        self.enabled = !self.enabled;
     }
 }
 
@@ -48,16 +35,7 @@ struct UvGridAssets {
 #[derive(Component)]
 struct OriginalMaterial(Handle<StandardMaterial>);
 
-fn init_uv_grid(
-    mut commands: Commands,
-    options: Option<Res<CliOptions>>,
-    mut mode: ResMut<UvGridMode>,
-    mut images: Option<ResMut<Assets<Image>>>,
-) {
-    if options.is_some_and(|options| options.uv_grid) {
-        mode.enabled = true;
-    }
-
+fn init_uv_grid(mut commands: Commands, mut images: Option<ResMut<Assets<Image>>>) {
     let Some(images) = images.as_mut() else {
         return;
     };
@@ -70,7 +48,7 @@ fn init_uv_grid(
 
 fn sync_uv_grid_materials(
     mut commands: Commands,
-    mode: Res<UvGridMode>,
+    mode: Res<RenderMode>,
     assets: Option<ResMut<UvGridAssets>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut unswapped: Query<
@@ -79,7 +57,7 @@ fn sync_uv_grid_materials(
     >,
     mut swapped: Query<(Entity, &mut MeshMaterial3d<StandardMaterial>, &OriginalMaterial)>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::UvGrid {
         let (Some(mut assets), Some(mut materials)) = (assets, materials) else {
             return;
         };
@@ -278,7 +256,7 @@ mod tests {
         );
 
         // Enable UV grid mode: material is swapped to a UV-textured override.
-        app.world_mut().resource_mut::<UvGridMode>().enabled = true;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::UvGrid;
         app.update();
         let swapped_handle = app
             .world()
@@ -296,7 +274,7 @@ mod tests {
         assert_eq!(swapped_mat.base_color, Color::WHITE);
 
         // Disable UV grid mode: original material is restored.
-        app.world_mut().resource_mut::<UvGridMode>().enabled = false;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Lit;
         app.update();
         assert_eq!(
             app.world().get::<MeshMaterial3d<StandardMaterial>>(entity).unwrap().0,

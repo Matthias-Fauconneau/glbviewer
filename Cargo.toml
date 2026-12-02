@@ -11,6 +11,7 @@ base64 = "0.23"
 # Only the 3D stack: no audio, UI or 2D. `jpeg` is not on by default but is
 # needed for the many glTF files with JPEG textures.
 bevy = { version = "0.20", default-features = false, features = ["3d", "file_watcher", "jpeg", "webp", "basis-universal"] }
+clap = { version = "4", features = ["derive"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 meval = "0.2.0"
 percent-encoding = "2"

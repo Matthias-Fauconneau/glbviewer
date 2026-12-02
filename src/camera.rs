@@ -11,7 +11,7 @@ use bevy::{
 };
 
 use crate::{
-    cli::{CliOptions, RenderSize, ViewAngle},
+    cli::{CliOptions, RenderMode, RenderSize, ViewAngle},
     model::ModelBounds,
 };
 
@@ -94,12 +94,12 @@ fn spawn_camera(
             error!("offscreen rendering requires Bevy's image assets");
             return;
         };
-        let format = if options.normals || options.world_y {
+        let format = if matches!(options.mode, RenderMode::Normals | RenderMode::WorldY) {
             TextureFormat::Rgba16Float
         } else {
             TextureFormat::Rgba8UnormSrgb
         };
-        let clear_color = if options.world_y {
+        let clear_color = if options.mode == RenderMode::WorldY {
             Color::srgba(0.0, 0.0, 0.0, 0.0)
         } else {
             Color::srgba(0.15, 0.15, 0.18, 0.0)
@@ -276,10 +276,7 @@ mod tests {
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),
-            uv_grid: false,
-            normals: false,
-            world_y: false,
-            albedo: false,
+            mode: RenderMode::default(),
             ortho: true,
             scale: None,
         })
@@ -334,10 +331,7 @@ mod tests {
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),
-            uv_grid: false,
-            normals: false,
-            world_y: false,
-            albedo: false,
+            mode: RenderMode::default(),
             ortho,
             scale: Some(scale),
         };

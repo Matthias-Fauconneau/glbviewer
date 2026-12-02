@@ -101,7 +101,7 @@ fn request_capture(
     *requested = true;
 
     let path = options.output.clone().expect("checked above");
-    let grayscale_16 = options.world_y;
+    let grayscale_16 = options.mode == crate::cli::RenderMode::WorldY;
     commands
         .spawn(Screenshot::image(target.expect("checked above").0.clone()))
         .observe(
@@ -340,10 +340,7 @@ mod tests {
                 view: ViewAngle::default(),
                 light: None,
                 view_control: ViewControl::default(),
-                uv_grid: false,
-                normals: false,
-                world_y: false,
-                albedo: false,
+                mode: crate::cli::RenderMode::default(),
                 ortho: false,
                 scale: None,
             })

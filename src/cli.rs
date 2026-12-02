@@ -1,9 +1,8 @@
 //! Command-line argument handling.
 
 use bevy::prelude::{Quat, Resource};
+use clap::{Parser, ValueEnum};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
-
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <SIZE|WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--albedo] [--ortho] [--scale <SCALE>] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -75,13 +74,36 @@ impl LightAngle {
 }
 
 /// How mouse-dragging rotates the model.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Resource, ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewControl {
     /// Keeps the model's vertical axis upright (yaw around vertical axis, then pitch).
     #[default]
     Turntable,
     /// Free rotation around the camera's world axes.
     Orbital,
+}
+
+/// Shading/visualization mode for rendering the model.
+#[derive(Resource, ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RenderMode {
+    /// Standard lit PBR rendering.
+    #[default]
+    Lit,
+    /// Unlit flat albedo (base color).
+    Albedo,
+    /// World-space surface normals mapped from `[-1, 1]` to `[0, 1]`.
+    Normals,
+    /// Raw world-space Y height clamped to `[0, 1]`.
+    WorldY,
+    /// Procedural UV test/debug grid texture.
+    UvGrid,
+}
+
+impl RenderMode {
+    /// Toggles `target` on, or returns to [`RenderMode::Lit`] if already active.
+    pub fn toggle(&mut self, target: Self) {
+        *self = if *self == target { Self::Lit } else { target };
+    }
 }
 
 /// Parsed command-line options, independent of the argument parsing library.
@@ -93,18 +115,15 @@ pub struct CliOptions {
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
     pub view_control: ViewControl,
-    pub uv_grid: bool,
-    pub normals: bool,
-    pub world_y: bool,
-    pub albedo: bool,
+    pub mode: RenderMode,
     pub ortho: bool,
     pub scale: Option<f32>,
 }
 
 #[derive(Debug)]
 pub enum CliError {
-    /// Wrong or malformed command-line arguments.
-    Usage,
+    /// Clap parsing, help, or version output.
+    Clap(clap::Error),
     /// The path could not be resolved (missing file, permissions, ...).
     Unreadable(PathBuf, io::Error),
     /// The path resolved to something without a file name, such as `/`.
@@ -114,20 +133,26 @@ pub enum CliError {
 }
 
 impl CliError {
-    /// Process exit code for this error, following the `sysexits.h` convention
-    /// of 2 for a usage error.
+    /// Process exit code for this error (`0` for `--help`/`--version`, `2` for
+    /// usage errors, `1` for I/O or path errors).
     pub fn exit_code(&self) -> u8 {
         match self {
-            CliError::Usage => 2,
+            CliError::Clap(err) => err.exit_code() as u8,
             _ => 1,
         }
+    }
+
+    /// Returns `true` if this is a Clap usage/help/version error.
+    #[cfg(test)]
+    fn is_usage(&self) -> bool {
+        matches!(self, CliError::Clap(err) if err.exit_code() != 0)
     }
 }
 
 impl fmt::Display for CliError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            CliError::Usage => f.write_str(USAGE),
+            CliError::Clap(err) => fmt::Display::fmt(err, f),
             CliError::Unreadable(path, err) => {
                 write!(f, "error: cannot open {}: {err}", path.display())
             }
@@ -141,180 +166,84 @@ impl fmt::Display for CliError {
 
 impl std::error::Error for CliError {}
 
+#[derive(Parser, Debug)]
+#[command(
+    name = "glbviewer",
+    version,
+    about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models"
+)]
+struct CliArgs {
+    /// Path to the .glb or .gltf model file.
+    #[arg(value_name = "MODEL")]
+    model: PathBuf,
+
+    /// Save a single render to a .png file without opening a window.
+    #[arg(long, value_name = "FILE.PNG", value_parser = parse_output_path)]
+    output: Option<PathBuf>,
+
+    /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; supports math expressions.
+    #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
+    size: Option<RenderSize>,
+
+    /// Initial camera/view orientation (preset or <YAW,PITCH> in degrees).
+    #[arg(long, default_value = "front", allow_hyphen_values = true, value_parser = parse_view)]
+    view: ViewAngle,
+
+    /// Directional sun angle as <YAW,PITCH> in degrees in scene space.
+    #[arg(long, value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
+    light: Option<LightAngle>,
+
+    /// How mouse-dragging rotates the model.
+    #[arg(long, value_enum, ignore_case = true, default_value_t = ViewControl::Turntable)]
+    view_control: ViewControl,
+
+    /// Rendering/visualization mode.
+    #[arg(long, value_enum, ignore_case = true, default_value_t = RenderMode::Lit)]
+    mode: RenderMode,
+
+    /// Use an orthographic projection instead of perspective.
+    #[arg(long)]
+    ortho: bool,
+
+    /// Explicit view scale (accepts math expressions like 1/6); disables auto-fit.
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_scale)]
+    scale: Option<f32>,
+}
+
 /// Parses arguments (excluding the program name) and validates the model path.
-///
-/// This is deliberately a small, isolated parser so it can be replaced with
-/// Clap without changing the options consumed by the app.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, CliError> {
-    let mut args = args.into_iter();
-    let mut model = None;
-    let mut output = None;
-    let mut size = None;
-    let mut view = None;
-    let mut light = None;
-    let mut view_control = None;
-    let mut uv_grid = false;
-    let mut normals = false;
-    let mut world_y = false;
-    let mut albedo = false;
-    let mut ortho = false;
-    let mut scale = None;
-    let mut options_ended = false;
+    let parsed = CliArgs::try_parse_from(std::iter::once(OsString::from("glbviewer")).chain(args))
+        .map_err(CliError::Clap)?;
 
-    while let Some(arg) = args.next() {
-        if !options_ended && arg == "--" {
-            options_ended = true;
-            continue;
-        }
-
-        if !options_ended && arg == "--output" {
-            if output.is_some() {
-                return Err(CliError::Usage);
-            }
-            let Some(value) = args.next() else {
-                return Err(CliError::Usage);
-            };
-            let path = PathBuf::from(value);
-            if !path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-            {
-                return Err(CliError::Usage);
-            }
-            output = Some(path);
-            continue;
-        }
-
-        if !options_ended && arg == "--size" {
-            if size.is_some() {
-                return Err(CliError::Usage);
-            }
-            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
-                return Err(CliError::Usage);
-            };
-            size = Some(parse_size(&value).ok_or(CliError::Usage)?);
-            continue;
-        }
-
-        if !options_ended && arg == "--view" {
-            if view.is_some() {
-                return Err(CliError::Usage);
-            }
-            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
-                return Err(CliError::Usage);
-            };
-            view = Some(parse_view(&value).ok_or(CliError::Usage)?);
-            continue;
-        }
-
-        if !options_ended && arg == "--light" {
-            if light.is_some() {
-                return Err(CliError::Usage);
-            }
-            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
-                return Err(CliError::Usage);
-            };
-            light = Some(parse_light(&value).ok_or(CliError::Usage)?);
-            continue;
-        }
-
-        if !options_ended && arg == "--view-control" {
-            if view_control.is_some() {
-                return Err(CliError::Usage);
-            }
-            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
-                return Err(CliError::Usage);
-            };
-            view_control = Some(parse_view_control(&value).ok_or(CliError::Usage)?);
-            continue;
-        }
-
-        if !options_ended && arg == "--uv-grid" {
-            if uv_grid {
-                return Err(CliError::Usage);
-            }
-            uv_grid = true;
-            continue;
-        }
-
-        if !options_ended && arg == "--normals" {
-            if normals {
-                return Err(CliError::Usage);
-            }
-            normals = true;
-            continue;
-        }
-
-        if !options_ended && arg == "--world-y" {
-            if world_y {
-                return Err(CliError::Usage);
-            }
-            world_y = true;
-            continue;
-        }
-
-        if !options_ended && arg == "--albedo" {
-            if albedo {
-                return Err(CliError::Usage);
-            }
-            albedo = true;
-            continue;
-        }
-
-        if !options_ended && arg == "--ortho" {
-            if ortho {
-                return Err(CliError::Usage);
-            }
-            ortho = true;
-            continue;
-        }
-
-        if !options_ended && arg == "--scale" {
-            if scale.is_some() {
-                return Err(CliError::Usage);
-            }
-            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
-                return Err(CliError::Usage);
-            };
-            scale = Some(parse_scale(&value).ok_or(CliError::Usage)?);
-            continue;
-        }
-
-        if !options_ended && arg.to_string_lossy().starts_with('-') {
-            return Err(CliError::Usage);
-        }
-        if model.replace(arg).is_some() {
-            return Err(CliError::Usage);
-        }
-    }
-
-    let model = model.ok_or(CliError::Usage)?;
-    let mode_count =
-        u8::from(uv_grid) + u8::from(normals) + u8::from(world_y) + u8::from(albedo);
-    if (size.is_some() && output.is_none()) || mode_count > 1 {
-        return Err(CliError::Usage);
-    }
-
-    let model = resolve_model(PathBuf::from(model))?;
+    let model = resolve_model(parsed.model)?;
     Ok(CliOptions {
         model,
-        output,
-        size: size.unwrap_or_default(),
-        view: view.unwrap_or_default(),
-        light,
-        view_control: view_control.unwrap_or_default(),
-        uv_grid,
-        normals,
-        world_y,
-        albedo,
-        ortho,
-        scale,
+        output: parsed.output,
+        size: parsed.size.unwrap_or_default(),
+        view: parsed.view,
+        light: parsed.light,
+        view_control: parsed.view_control,
+        mode: parsed.mode,
+        ortho: parsed.ortho,
+        scale: parsed.scale,
     })
 }
 
-fn parse_view(value: &str) -> Option<ViewAngle> {
-    match value.to_ascii_lowercase().as_str() {
+fn parse_output_path(value: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(value);
+    if path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
+    {
+        Ok(path)
+    } else {
+        Err(format!("output path must end with .png: {value}"))
+    }
+}
+
+fn parse_view(value: &str) -> Result<ViewAngle, String> {
+    let parsed = match value.to_ascii_lowercase().as_str() {
         "front" => Some(ViewAngle {
             yaw_deg: 0.0,
             pitch_deg: 0.0,
@@ -340,16 +269,15 @@ fn parse_view(value: &str) -> Option<ViewAngle> {
             pitch_deg: -90.0,
         }),
         "iso" | "isometric" => Some(ViewAngle::ISOMETRIC),
-        _ => {
-            let (yaw_deg, pitch_deg) = parse_yaw_pitch(value)?;
-            Some(ViewAngle { yaw_deg, pitch_deg })
-        }
-    }
+        _ => parse_yaw_pitch(value).map(|(yaw_deg, pitch_deg)| ViewAngle { yaw_deg, pitch_deg }),
+    };
+    parsed.ok_or_else(|| format!("invalid view '{value}'"))
 }
 
-fn parse_light(value: &str) -> Option<LightAngle> {
-    let (yaw_deg, pitch_deg) = parse_yaw_pitch(value)?;
-    Some(LightAngle { yaw_deg, pitch_deg })
+fn parse_light(value: &str) -> Result<LightAngle, String> {
+    parse_yaw_pitch(value)
+        .map(|(yaw_deg, pitch_deg)| LightAngle { yaw_deg, pitch_deg })
+        .ok_or_else(|| format!("invalid light angle '{value}', expected <YAW,PITCH>"))
 }
 
 fn parse_yaw_pitch(value: &str) -> Option<(f32, f32)> {
@@ -359,27 +287,18 @@ fn parse_yaw_pitch(value: &str) -> Option<(f32, f32)> {
     (yaw_deg.is_finite() && pitch_deg.is_finite()).then_some((yaw_deg, pitch_deg))
 }
 
-fn parse_view_control(value: &str) -> Option<ViewControl> {
-    match value.to_ascii_lowercase().as_str() {
-        "turntable" => Some(ViewControl::Turntable),
-        "orbital" => Some(ViewControl::Orbital),
-        _ => None,
-    }
-}
-
-fn parse_size(value: &str) -> Option<RenderSize> {
-    if let Some((width, height)) = value.split_once('x') {
-        Some(RenderSize {
-            width: parse_size_dimension(width)?,
-            height: parse_size_dimension(height)?,
+fn parse_size(value: &str) -> Result<RenderSize, String> {
+    let parsed = if let Some((width, height)) = value.split_once('x') {
+        parse_size_dimension(width).zip(parse_size_dimension(height)).map(|(width, height)| {
+            RenderSize { width, height }
         })
     } else {
-        let side = parse_size_dimension(value)?;
-        Some(RenderSize {
+        parse_size_dimension(value).map(|side| RenderSize {
             width: side,
             height: side,
         })
-    }
+    };
+    parsed.ok_or_else(|| format!("invalid size '{value}'"))
 }
 
 fn parse_size_dimension(value: &str) -> Option<u32> {
@@ -391,9 +310,11 @@ fn parse_size_dimension(value: &str) -> Option<u32> {
         .then_some(parsed as u32)
 }
 
-fn parse_scale(value: &str) -> Option<f32> {
-    let parsed = meval::eval_str(value).ok()? as f32;
-    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
+fn parse_scale(value: &str) -> Result<f32, String> {
+    let parsed = meval::eval_str(value).map_err(|_| format!("invalid scale '{value}'"))? as f32;
+    (parsed.is_finite() && parsed > 0.0)
+        .then_some(parsed)
+        .ok_or_else(|| format!("scale must be positive and finite: '{value}'"))
 }
 
 fn resolve_model(path: PathBuf) -> Result<ModelPath, CliError> {
@@ -434,14 +355,15 @@ mod tests {
 
     #[test]
     fn rejects_wrong_argument_count() {
-        assert!(matches!(parse(args(&[])), Err(CliError::Usage)));
-        assert!(matches!(
+        assert!(parse(args(&[])).unwrap_err().is_usage());
+        assert!(
             parse([
                 valid_model().into_os_string(),
                 valid_model().into_os_string()
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]
@@ -511,8 +433,7 @@ mod tests {
         assert_eq!(options.view, ViewAngle::default());
         assert_eq!(options.light, None);
         assert_eq!(options.view_control, ViewControl::Turntable);
-        assert!(!options.uv_grid);
-        assert!(!options.normals);
+        assert_eq!(options.mode, RenderMode::Lit);
         assert!(!options.ortho);
         assert_eq!(options.scale, None);
     }
@@ -537,142 +458,89 @@ mod tests {
         .unwrap();
         assert_eq!(turntable.view_control, ViewControl::Turntable);
 
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--view-control"),
                 OsString::from("trackball"),
                 model.clone(),
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
 
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--view-control"),
                 OsString::from("turntable"),
                 OsString::from("--view-control"),
                 OsString::from("orbital"),
                 model,
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]
-    fn parses_uv_grid_and_rejects_duplicate() {
+    fn parses_render_modes_and_rejects_invalid_or_duplicate() {
         let model = valid_model().into_os_string();
-        let options = parse([OsString::from("--uv-grid"), model.clone()]).unwrap();
-        assert!(options.uv_grid);
+        let cases = [
+            ("lit", RenderMode::Lit),
+            ("albedo", RenderMode::Albedo),
+            ("normals", RenderMode::Normals),
+            ("world-y", RenderMode::WorldY),
+            ("uv-grid", RenderMode::UvGrid),
+            ("UV-GRID", RenderMode::UvGrid),
+        ];
 
-        let options_after = parse([model.clone(), OsString::from("--uv-grid")]).unwrap();
-        assert!(options_after.uv_grid);
-
-        assert!(matches!(
-            parse([
-                OsString::from("--uv-grid"),
-                OsString::from("--uv-grid"),
-                model,
-            ]),
-            Err(CliError::Usage)
-        ));
-    }
-
-    #[test]
-    fn parses_normals_and_rejects_duplicate_or_with_uv_grid() {
-        let model = valid_model().into_os_string();
-        let options = parse([OsString::from("--normals"), model.clone()]).unwrap();
-        assert!(options.normals);
-
-        let options_after = parse([model.clone(), OsString::from("--normals")]).unwrap();
-        assert!(options_after.normals);
-
-        assert!(matches!(
-            parse([
-                OsString::from("--normals"),
-                OsString::from("--normals"),
+        for (flag, expected) in cases {
+            let before = parse([
+                OsString::from("--mode"),
+                OsString::from(flag),
                 model.clone(),
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap();
+            assert_eq!(before.mode, expected);
 
-        assert!(matches!(
-            parse([
-                OsString::from("--uv-grid"),
-                OsString::from("--normals"),
-                model,
-            ]),
-            Err(CliError::Usage)
-        ));
-    }
-
-    #[test]
-    fn parses_world_y_and_rejects_duplicate_or_conflicting_modes() {
-        let model = valid_model().into_os_string();
-        let options = parse([OsString::from("--world-y"), model.clone()]).unwrap();
-        assert!(options.world_y);
-
-        let options_after = parse([model.clone(), OsString::from("--world-y")]).unwrap();
-        assert!(options_after.world_y);
-
-        assert!(matches!(
-            parse([
-                OsString::from("--world-y"),
-                OsString::from("--world-y"),
+            let after = parse([
                 model.clone(),
-            ]),
-            Err(CliError::Usage)
-        ));
-
-        assert!(matches!(
-            parse([
-                OsString::from("--uv-grid"),
-                OsString::from("--world-y"),
-                model.clone(),
-            ]),
-            Err(CliError::Usage)
-        ));
-
-        assert!(matches!(
-            parse([
-                OsString::from("--normals"),
-                OsString::from("--world-y"),
-                model,
-            ]),
-            Err(CliError::Usage)
-        ));
-    }
-
-    #[test]
-    fn parses_albedo_and_rejects_duplicate_or_conflicting_modes() {
-        let model = valid_model().into_os_string();
-        let options = parse([OsString::from("--albedo"), model.clone()]).unwrap();
-        assert!(options.albedo);
-        assert!(!options.uv_grid);
-        assert!(!options.normals);
-        assert!(!options.world_y);
-
-        let options_after = parse([model.clone(), OsString::from("--albedo")]).unwrap();
-        assert!(options_after.albedo);
-
-        assert!(matches!(
-            parse([
-                OsString::from("--albedo"),
-                OsString::from("--albedo"),
-                model.clone(),
-            ]),
-            Err(CliError::Usage)
-        ));
-
-        for other in ["--uv-grid", "--normals", "--world-y"] {
-            assert!(matches!(
-                parse([
-                    OsString::from(other),
-                    OsString::from("--albedo"),
-                    model.clone(),
-                ]),
-                Err(CliError::Usage)
-            ));
+                OsString::from("--mode"),
+                OsString::from(flag),
+            ])
+            .unwrap();
+            assert_eq!(after.mode, expected);
         }
+
+        assert!(
+            parse([
+                OsString::from("--mode"),
+                OsString::from("wireframe"),
+                model.clone(),
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+
+        assert!(
+            parse([
+                OsString::from("--mode"),
+                OsString::from("albedo"),
+                OsString::from("--mode"),
+                OsString::from("normals"),
+                model,
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+    }
+
+    #[test]
+    fn help_and_version_exit_zero() {
+        let help = parse(args(&["--help"])).unwrap_err();
+        assert_eq!(help.exit_code(), 0);
+
+        let version = parse(args(&["--version"])).unwrap_err();
+        assert_eq!(version.exit_code(), 0);
     }
 
     #[test]
@@ -684,14 +552,15 @@ mod tests {
         let options_after = parse([model.clone(), OsString::from("--ortho")]).unwrap();
         assert!(options_after.ortho);
 
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--ortho"),
                 OsString::from("--ortho"),
                 model,
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]
@@ -715,26 +584,28 @@ mod tests {
         assert!((expr.scale.unwrap() - 0.75).abs() < 1e-6);
 
         for invalid in ["0", "-1", "1/0", "0/0", "abc", ""] {
-            assert!(matches!(
+            assert!(
                 parse([
                     OsString::from("--scale"),
                     OsString::from(invalid),
                     model.clone(),
-                ]),
-                Err(CliError::Usage)
-            ));
+                ])
+                .unwrap_err()
+                .is_usage()
+            );
         }
 
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--scale"),
                 OsString::from("1"),
                 OsString::from("--scale"),
                 OsString::from("2"),
                 model,
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]
@@ -798,28 +669,28 @@ mod tests {
         let model = valid_model().into_os_string();
         for bad in ["unknown", "45", "45,NaN", "inf,10", "1,2,3"] {
             assert!(
-                matches!(
-                    parse([
-                        OsString::from("--view"),
-                        OsString::from(bad),
-                        model.clone(),
-                    ]),
-                    Err(CliError::Usage)
-                ),
+                parse([
+                    OsString::from("--view"),
+                    OsString::from(bad),
+                    model.clone(),
+                ])
+                .unwrap_err()
+                .is_usage(),
                 "expected usage error for --view {bad}"
             );
         }
 
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--view"),
                 OsString::from("iso"),
                 OsString::from("--view"),
                 OsString::from("top"),
                 model,
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]
@@ -856,28 +727,28 @@ mod tests {
 
         for bad in ["", "45", "45,NaN", "inf,10", "1,2,3", "top"] {
             assert!(
-                matches!(
-                    parse([
-                        OsString::from("--light"),
-                        OsString::from(bad),
-                        model.clone(),
-                    ]),
-                    Err(CliError::Usage)
-                ),
+                parse([
+                    OsString::from("--light"),
+                    OsString::from(bad),
+                    model.clone(),
+                ])
+                .unwrap_err()
+                .is_usage(),
                 "expected usage error for --light {bad}"
             );
         }
 
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--light"),
                 OsString::from("0,0"),
                 OsString::from("--light"),
                 OsString::from("45,45"),
                 model,
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]
@@ -900,40 +771,44 @@ mod tests {
     #[test]
     fn rejects_invalid_or_duplicate_render_options() {
         let model = valid_model().into_os_string();
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--output"),
                 OsString::from("out.jpg"),
                 model.clone()
-            ]),
-            Err(CliError::Usage)
-        ));
-        assert!(matches!(
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+        assert!(
             parse([
                 OsString::from("--output"),
                 OsString::from("out.png"),
                 OsString::from("--size"),
                 OsString::from("0x10"),
                 model.clone()
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
         for invalid in ["0", "-512", "1/0", "0/0", "100.5", "2^32", "abc", "", "10x20x30"] {
-            assert!(matches!(
+            assert!(
                 parse([
                     OsString::from("--output"),
                     OsString::from("out.png"),
                     OsString::from("--size"),
                     OsString::from(invalid),
                     model.clone()
-                ]),
-                Err(CliError::Usage)
-            ));
+                ])
+                .unwrap_err()
+                .is_usage()
+            );
         }
-        assert!(matches!(
-            parse([OsString::from("--size"), OsString::from("10x10"), model]),
-            Err(CliError::Usage)
-        ));
+        assert!(
+            parse([OsString::from("--size"), OsString::from("10x10"), model])
+                .unwrap_err()
+                .is_usage()
+        );
     }
 
     #[test]
@@ -992,17 +867,18 @@ mod tests {
     #[test]
     fn rejects_duplicate_flags() {
         let model = valid_model().into_os_string();
-        assert!(matches!(
+        assert!(
             parse([
                 OsString::from("--output"),
                 OsString::from("one.png"),
                 OsString::from("--output"),
                 OsString::from("two.png"),
                 model.clone(),
-            ]),
-            Err(CliError::Usage)
-        ));
-        assert!(matches!(
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+        assert!(
             parse([
                 OsString::from("--output"),
                 OsString::from("one.png"),
@@ -1011,9 +887,10 @@ mod tests {
                 OsString::from("--size"),
                 OsString::from("800x600"),
                 model,
-            ]),
-            Err(CliError::Usage)
-        ));
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 
     #[test]

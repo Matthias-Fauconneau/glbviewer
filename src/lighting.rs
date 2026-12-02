@@ -100,10 +100,7 @@ mod tests {
             view,
             light: Some(light),
             view_control: ViewControl::default(),
-            uv_grid: false,
-            normals: false,
-            world_y: false,
-            albedo: false,
+            mode: crate::cli::RenderMode::default(),
             ortho: false,
             scale: None,
         })

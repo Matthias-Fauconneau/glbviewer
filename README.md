@@ -16,10 +16,10 @@ glbviewer path/to/model.gltf
 glbviewer --view iso path/to/model.glb
 glbviewer --light -45,60 path/to/model.glb
 glbviewer --view-control orbital path/to/model.glb
-glbviewer --uv-grid path/to/model.glb
-glbviewer --normals path/to/model.glb
-glbviewer --world-y path/to/model.glb
-glbviewer --albedo path/to/model.glb
+glbviewer --mode uv-grid path/to/model.glb
+glbviewer --mode normals path/to/model.glb
+glbviewer --mode world-y path/to/model.glb
+glbviewer --mode albedo path/to/model.glb
 glbviewer --ortho path/to/model.glb
 glbviewer --ortho --scale 1/6 path/to/model.glb
 glbviewer --output render.png path/to/model.glb
@@ -38,14 +38,12 @@ sets the directional sun angle in degrees in scene space (using the same
 `<yaw>,<pitch>` conventions pointing toward the light source, so it rotates with
 the model rather than staying fixed to the view). `--view-control <MODE>`
 sets how mouse-dragging rotates the model (`turntable`, the default, or
-`orbital`). `--uv-grid` starts
-in UV test/debug grid mode, replacing model textures with a generated UV grid.
-`--normals` renders world-space surface normals (mapped from `[-1, 1]` to
-`[0, 1]`; with `--output`, saved as a 16-bit PNG).
-`--world-y` renders raw world-space Y height (clamped to `[0, 1]`; with
-`--output`, saved as a single-channel 16-bit grayscale PNG).
-`--albedo` renders flat unlit albedo (base color) without lighting or tone
-mapping.
+`orbital`). `--mode <MODE>` sets the rendering mode: `lit` (default PBR),
+`uv-grid` (replaces model textures with a generated UV grid), `normals`
+(world-space surface normals mapped from `[-1, 1]` to `[0, 1]`; with `--output`,
+saved as a 16-bit PNG), `world-y` (raw world-space Y height clamped to `[0, 1]`;
+with `--output`, saved as a single-channel 16-bit grayscale PNG), or `albedo`
+(flat unlit base color without lighting or tone mapping).
 `--ortho` uses an orthographic projection instead of the default perspective
 camera. `--scale <SCALE>` sets an explicit view scale (accepting simple math
 expressions like `1/6`) and disables automatic model-size fitting.

@@ -30,7 +30,12 @@ fn main() -> AppExit {
     let options = match cli::parse(std::env::args_os().skip(1)) {
         Ok(options) => options,
         Err(err) => {
-            eprintln!("{err}");
+            match &err {
+                cli::CliError::Clap(clap_err) => {
+                    let _ = clap_err.print();
+                }
+                _ => eprintln!("{err}"),
+            }
             return AppExit::from_code(err.exit_code());
         }
     };
@@ -46,7 +51,8 @@ fn main() -> AppExit {
     let model_dir = options.model.dir.clone();
     let model_file = options.model.file.clone();
     let mut app = App::new();
-    app.insert_resource(options)
+    app.insert_resource(options.mode)
+        .insert_resource(options)
         // Must come before `AssetPlugin` (in `DefaultPlugins`) to replace its
         // default file reader.
         .register_asset_source(

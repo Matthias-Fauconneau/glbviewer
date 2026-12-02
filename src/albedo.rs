@@ -4,7 +4,7 @@ use std::collections::HashMap;
 
 use bevy::{core_pipeline::tonemapping::Tonemapping, prelude::*};
 
-use crate::cli::CliOptions;
+use crate::cli::RenderMode;
 
 pub struct AlbedoPlugin;
 
@@ -14,26 +14,12 @@ pub struct AlbedoSyncSet;
 
 impl Plugin for AlbedoPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<AlbedoMode>()
+        app.init_resource::<RenderMode>()
             .init_resource::<AlbedoOverrides>()
-            .add_systems(Startup, init_albedo)
             .add_systems(
                 Update,
                 (sync_albedo_materials, sync_albedo_tonemapping).in_set(AlbedoSyncSet),
             );
-    }
-}
-
-/// Whether the model is currently rendered as flat unlit albedo (base color)
-/// instead of its full PBR materials and lighting.
-#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct AlbedoMode {
-    pub enabled: bool,
-}
-
-impl AlbedoMode {
-    pub fn toggle(&mut self) {
-        self.enabled = !self.enabled;
     }
 }
 
@@ -51,15 +37,9 @@ struct OriginalMaterial(Handle<StandardMaterial>);
 #[derive(Component)]
 struct OriginalTonemapping(Tonemapping);
 
-fn init_albedo(options: Option<Res<CliOptions>>, mut mode: ResMut<AlbedoMode>) {
-    if options.is_some_and(|options| options.albedo) {
-        mode.enabled = true;
-    }
-}
-
 fn sync_albedo_materials(
     mut commands: Commands,
-    mode: Res<AlbedoMode>,
+    mode: Res<RenderMode>,
     overrides: Option<ResMut<AlbedoOverrides>>,
     materials: Option<ResMut<Assets<StandardMaterial>>>,
     mut unswapped: Query<
@@ -68,7 +48,7 @@ fn sync_albedo_materials(
     >,
     mut swapped: Query<(Entity, &mut MeshMaterial3d<StandardMaterial>, &OriginalMaterial)>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::Albedo {
         let (Some(mut overrides), Some(mut materials)) = (overrides, materials) else {
             return;
         };
@@ -98,11 +78,11 @@ fn sync_albedo_materials(
 
 fn sync_albedo_tonemapping(
     mut commands: Commands,
-    mode: Res<AlbedoMode>,
+    mode: Res<RenderMode>,
     mut active: Query<(Entity, &mut Tonemapping), (With<Camera3d>, Without<OriginalTonemapping>)>,
     mut saved: Query<(Entity, &mut Tonemapping, &OriginalTonemapping), With<Camera3d>>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::Albedo {
         for (entity, mut tonemapping) in &mut active {
             let orig = *tonemapping;
             *tonemapping = Tonemapping::None;
@@ -139,9 +119,8 @@ mod tests {
         app.add_plugins((MinimalPlugins, bevy::asset::AssetPlugin::default()))
             .init_asset::<StandardMaterial>();
 
-        app.init_resource::<AlbedoMode>()
+        app.init_resource::<RenderMode>()
             .init_resource::<AlbedoOverrides>()
-            .add_systems(Startup, init_albedo)
             .add_systems(Update, (sync_albedo_materials, sync_albedo_tonemapping));
 
         let orig_handle = app
@@ -169,7 +148,7 @@ mod tests {
             orig_handle
         );
 
-        app.world_mut().resource_mut::<AlbedoMode>().enabled = true;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Albedo;
         app.update();
         let swapped_handle = app
             .world()
@@ -187,7 +166,7 @@ mod tests {
         assert_eq!(swapped_mat.base_color, Color::srgb(0.2, 0.4, 0.8));
         assert_eq!(swapped_mat.emissive, LinearRgba::BLACK);
 
-        app.world_mut().resource_mut::<AlbedoMode>().enabled = false;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Lit;
         app.update();
         assert_eq!(
             app.world()

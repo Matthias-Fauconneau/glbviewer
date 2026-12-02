@@ -66,7 +66,7 @@ fn renders_the_example_cube_to_a_transparent_png() {
     std::fs::remove_file(output).unwrap();
 }
 
-/// Exercises `--normals --output` and verifies 16-bit PNG output with world-space normals.
+/// Exercises `--mode normals --output` and verifies 16-bit PNG output with world-space normals.
 #[test]
 #[ignore = "requires a working GPU or software graphics adapter"]
 fn renders_the_example_cube_normals_to_16bit_png() {
@@ -79,7 +79,8 @@ fn renders_the_example_cube_normals_to_16bit_png() {
     let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
     let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
         .args([
-            "--normals",
+            "--mode",
+            "normals",
             "--output",
             output.to_str().unwrap(),
             "--size",
@@ -121,7 +122,7 @@ fn renders_the_example_cube_normals_to_16bit_png() {
     std::fs::remove_file(output).unwrap();
 }
 
-/// Exercises `--world-y --output` and verifies single-channel 16-bit grayscale PNG output.
+/// Exercises `--mode world-y --output` and verifies single-channel 16-bit grayscale PNG output.
 #[test]
 #[ignore = "requires a working GPU or software graphics adapter"]
 fn renders_the_example_cube_world_y_to_16bit_grayscale_png() {
@@ -134,7 +135,8 @@ fn renders_the_example_cube_world_y_to_16bit_grayscale_png() {
     let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
     let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
         .args([
-            "--world-y",
+            "--mode",
+            "world-y",
             "--output",
             output.to_str().unwrap(),
             "--size",
@@ -165,7 +167,7 @@ fn renders_the_example_cube_world_y_to_16bit_grayscale_png() {
     std::fs::remove_file(output).unwrap();
 }
 
-/// Exercises `--albedo --output` and verifies transparent 8-bit PNG output.
+/// Exercises `--mode albedo --output` and verifies transparent 8-bit PNG output.
 #[test]
 #[ignore = "requires a working GPU or software graphics adapter"]
 fn renders_the_example_cube_albedo_to_transparent_png() {
@@ -178,7 +180,8 @@ fn renders_the_example_cube_albedo_to_transparent_png() {
     let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
     let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
         .args([
-            "--albedo",
+            "--mode",
+            "albedo",
             "--output",
             output.to_str().unwrap(),
             "--size",

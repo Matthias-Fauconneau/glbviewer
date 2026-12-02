@@ -8,13 +8,9 @@ use bevy::{
 };
 
 use crate::{
-    albedo::AlbedoMode,
     camera::{self, Zoom},
-    cli::{CliOptions, ViewControl},
+    cli::{CliOptions, RenderMode, ViewControl},
     model::ModelBounds,
-    normals::NormalsMode,
-    uv_grid::UvGridMode,
-    world_y::WorldYMode,
 };
 
 /// Radians of rotation per pixel of mouse movement.
@@ -40,10 +36,7 @@ impl Plugin for ControlsPlugin {
                     toggle_view_control,
                     orbit_camera.after(toggle_view_control),
                     zoom_view.before(camera::apply_zoom),
-                    toggle_uv_grid,
-                    toggle_normals,
-                    toggle_world_y,
-                    toggle_albedo,
+                    toggle_render_mode,
                 ),
             );
     }
@@ -144,106 +137,20 @@ fn zoom_view(
     }
 }
 
-/// Pressing U toggles the UV test/debug grid mode.
-fn toggle_uv_grid(
-    keys: Res<ButtonInput<KeyCode>>,
-    uv_grid: Option<ResMut<UvGridMode>>,
-    normals: Option<ResMut<NormalsMode>>,
-    world_y: Option<ResMut<WorldYMode>>,
-    albedo: Option<ResMut<AlbedoMode>>,
-) {
-    if keys.just_pressed(KeyCode::KeyU)
-        && let Some(mut uv_grid) = uv_grid
-    {
-        uv_grid.toggle();
-        if uv_grid.enabled {
-            if let Some(mut normals) = normals {
-                normals.enabled = false;
-            }
-            if let Some(mut world_y) = world_y {
-                world_y.enabled = false;
-            }
-            if let Some(mut albedo) = albedo {
-                albedo.enabled = false;
-            }
-        }
-    }
-}
-
-/// Pressing N toggles the world-space surface normals mode.
-fn toggle_normals(
-    keys: Res<ButtonInput<KeyCode>>,
-    normals: Option<ResMut<NormalsMode>>,
-    uv_grid: Option<ResMut<UvGridMode>>,
-    world_y: Option<ResMut<WorldYMode>>,
-    albedo: Option<ResMut<AlbedoMode>>,
-) {
-    if keys.just_pressed(KeyCode::KeyN)
-        && let Some(mut normals) = normals
-    {
-        normals.toggle();
-        if normals.enabled {
-            if let Some(mut uv_grid) = uv_grid {
-                uv_grid.enabled = false;
-            }
-            if let Some(mut world_y) = world_y {
-                world_y.enabled = false;
-            }
-            if let Some(mut albedo) = albedo {
-                albedo.enabled = false;
-            }
-        }
-    }
-}
-
-/// Pressing Y toggles the world-space Y height mode.
-fn toggle_world_y(
-    keys: Res<ButtonInput<KeyCode>>,
-    world_y: Option<ResMut<WorldYMode>>,
-    uv_grid: Option<ResMut<UvGridMode>>,
-    normals: Option<ResMut<NormalsMode>>,
-    albedo: Option<ResMut<AlbedoMode>>,
-) {
-    if keys.just_pressed(KeyCode::KeyY)
-        && let Some(mut world_y) = world_y
-    {
-        world_y.toggle();
-        if world_y.enabled {
-            if let Some(mut uv_grid) = uv_grid {
-                uv_grid.enabled = false;
-            }
-            if let Some(mut normals) = normals {
-                normals.enabled = false;
-            }
-            if let Some(mut albedo) = albedo {
-                albedo.enabled = false;
-            }
-        }
-    }
-}
-
-/// Pressing A toggles the unlit albedo (base color) mode.
-fn toggle_albedo(
-    keys: Res<ButtonInput<KeyCode>>,
-    albedo: Option<ResMut<AlbedoMode>>,
-    uv_grid: Option<ResMut<UvGridMode>>,
-    normals: Option<ResMut<NormalsMode>>,
-    world_y: Option<ResMut<WorldYMode>>,
-) {
-    if keys.just_pressed(KeyCode::KeyA)
-        && let Some(mut albedo) = albedo
-    {
-        albedo.toggle();
-        if albedo.enabled {
-            if let Some(mut uv_grid) = uv_grid {
-                uv_grid.enabled = false;
-            }
-            if let Some(mut normals) = normals {
-                normals.enabled = false;
-            }
-            if let Some(mut world_y) = world_y {
-                world_y.enabled = false;
-            }
+/// Pressing U, N, Y, or A toggles UV grid, normals, world-Y, or albedo mode.
+fn toggle_render_mode(keys: Res<ButtonInput<KeyCode>>, mode: Option<ResMut<RenderMode>>) {
+    let Some(mut mode) = mode else {
+        return;
+    };
+    const BINDINGS: [(KeyCode, RenderMode); 4] = [
+        (KeyCode::KeyU, RenderMode::UvGrid),
+        (KeyCode::KeyN, RenderMode::Normals),
+        (KeyCode::KeyY, RenderMode::WorldY),
+        (KeyCode::KeyA, RenderMode::Albedo),
+    ];
+    for (key, target) in BINDINGS {
+        if keys.just_pressed(key) {
+            mode.toggle(target);
         }
     }
 }
@@ -383,171 +290,47 @@ mod tests {
     }
 
     #[test]
-    fn u_key_toggles_uv_grid_mode() {
+    fn mode_keys_toggle_and_switch_render_mode() {
         let mut app = app();
-        app.init_resource::<UvGridMode>();
-        assert!(!app.world().resource::<UvGridMode>().enabled);
+        app.init_resource::<RenderMode>();
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Lit);
 
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyU,
-            logical_key: Key::Character("u".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(app.world().resource::<UvGridMode>().enabled);
+        let press_and_release = |app: &mut App, key_code: KeyCode, ch: &str| {
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(ch.into()),
+                state: ButtonState::Pressed,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+            app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Character(ch.into()),
+                state: ButtonState::Released,
+                text: None,
+                repeat: false,
+                window: Entity::PLACEHOLDER,
+            });
+            app.update();
+        };
 
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyU,
-            logical_key: Key::Character("u".into()),
-            state: ButtonState::Released,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
+        press_and_release(&mut app, KeyCode::KeyU, "u");
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::UvGrid);
 
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyU,
-            logical_key: Key::Character("u".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(!app.world().resource::<UvGridMode>().enabled);
-    }
+        press_and_release(&mut app, KeyCode::KeyN, "n");
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Normals);
 
-    #[test]
-    fn n_key_toggles_normals_mode_and_disables_uv_grid() {
-        let mut app = app();
-        app.init_resource::<NormalsMode>()
-            .init_resource::<UvGridMode>();
-        app.world_mut().resource_mut::<UvGridMode>().enabled = true;
+        press_and_release(&mut app, KeyCode::KeyY, "y");
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::WorldY);
 
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyN,
-            logical_key: Key::Character("n".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(app.world().resource::<NormalsMode>().enabled);
-        assert!(!app.world().resource::<UvGridMode>().enabled);
+        press_and_release(&mut app, KeyCode::KeyA, "a");
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Albedo);
 
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyN,
-            logical_key: Key::Character("n".into()),
-            state: ButtonState::Released,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyN,
-            logical_key: Key::Character("n".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(!app.world().resource::<NormalsMode>().enabled);
-    }
-
-    #[test]
-    fn y_key_toggles_world_y_mode_and_disables_other_modes() {
-        let mut app = app();
-        app.init_resource::<WorldYMode>()
-            .init_resource::<NormalsMode>()
-            .init_resource::<UvGridMode>();
-        app.world_mut().resource_mut::<NormalsMode>().enabled = true;
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyY,
-            logical_key: Key::Character("y".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(app.world().resource::<WorldYMode>().enabled);
-        assert!(!app.world().resource::<NormalsMode>().enabled);
-        assert!(!app.world().resource::<UvGridMode>().enabled);
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyY,
-            logical_key: Key::Character("y".into()),
-            state: ButtonState::Released,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyY,
-            logical_key: Key::Character("y".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(!app.world().resource::<WorldYMode>().enabled);
-    }
-
-    #[test]
-    fn a_key_toggles_albedo_mode_and_disables_other_modes() {
-        let mut app = app();
-        app.init_resource::<AlbedoMode>()
-            .init_resource::<WorldYMode>()
-            .init_resource::<NormalsMode>()
-            .init_resource::<UvGridMode>();
-        app.world_mut().resource_mut::<NormalsMode>().enabled = true;
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyA,
-            logical_key: Key::Character("a".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(app.world().resource::<AlbedoMode>().enabled);
-        assert!(!app.world().resource::<NormalsMode>().enabled);
-        assert!(!app.world().resource::<WorldYMode>().enabled);
-        assert!(!app.world().resource::<UvGridMode>().enabled);
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyA,
-            logical_key: Key::Character("a".into()),
-            state: ButtonState::Released,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-
-        app.world_mut().write_message(KeyboardInput {
-            key_code: KeyCode::KeyA,
-            logical_key: Key::Character("a".into()),
-            state: ButtonState::Pressed,
-            text: None,
-            repeat: false,
-            window: Entity::PLACEHOLDER,
-        });
-        app.update();
-        assert!(!app.world().resource::<AlbedoMode>().enabled);
+        // Pressing the active mode key again returns to Lit.
+        press_and_release(&mut app, KeyCode::KeyA, "a");
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Lit);
     }
 
     fn drag_left(app: &mut App, delta: Vec2) {
@@ -652,10 +435,7 @@ mod tests {
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),
-            uv_grid: false,
-            normals: false,
-            world_y: false,
-            albedo: false,
+            mode: RenderMode::default(),
             ortho: true,
             scale: None,
         })

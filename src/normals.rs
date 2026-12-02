@@ -10,7 +10,7 @@ use bevy::{
     shader::ShaderRef,
 };
 
-use crate::cli::CliOptions;
+use crate::cli::RenderMode;
 
 const NORMALS_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("8c3f1a2d-5e4b-4b89-9c2a-1d3e5f7a9b0c");
@@ -49,26 +49,13 @@ impl Plugin for NormalsPlugin {
             );
         }
 
-        app.init_resource::<NormalsMode>()
+        app.init_resource::<RenderMode>()
             .add_plugins(MaterialPlugin::<NormalsMaterial>::default())
             .add_systems(Startup, init_normals)
             .add_systems(
                 Update,
                 (sync_normals_materials, sync_normals_tonemapping).in_set(NormalsSyncSet),
             );
-    }
-}
-
-/// Whether the model is currently rendered with world-space surface normals
-/// instead of its PBR materials.
-#[derive(Resource, Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct NormalsMode {
-    pub enabled: bool,
-}
-
-impl NormalsMode {
-    pub fn toggle(&mut self) {
-        self.enabled = !self.enabled;
     }
 }
 
@@ -128,14 +115,8 @@ impl Material for NormalsMaterial {
 
 fn init_normals(
     mut commands: Commands,
-    options: Option<Res<CliOptions>>,
-    mut mode: ResMut<NormalsMode>,
     mut materials: Option<ResMut<Assets<NormalsMaterial>>>,
 ) {
-    if options.is_some_and(|options| options.normals) {
-        mode.enabled = true;
-    }
-
     let Some(materials) = materials.as_mut() else {
         return;
     };
@@ -151,13 +132,13 @@ fn init_normals(
 
 fn sync_normals_materials(
     mut commands: Commands,
-    mode: Res<NormalsMode>,
+    mode: Res<RenderMode>,
     normals_materials: Option<Res<NormalsMaterials>>,
     standard_materials: Option<Res<Assets<StandardMaterial>>>,
     unswapped: Query<(Entity, &MeshMaterial3d<StandardMaterial>), Without<OriginalStandardMaterial>>,
     swapped: Query<(Entity, &OriginalStandardMaterial)>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::Normals {
         let (Some(normals_materials), Some(standard_materials)) =
             (normals_materials, standard_materials)
         else {
@@ -192,11 +173,11 @@ fn sync_normals_materials(
 
 fn sync_normals_tonemapping(
     mut commands: Commands,
-    mode: Res<NormalsMode>,
+    mode: Res<RenderMode>,
     mut active: Query<(Entity, &mut Tonemapping), (With<Camera3d>, Without<OriginalTonemapping>)>,
     mut saved: Query<(Entity, &mut Tonemapping, &OriginalTonemapping), With<Camera3d>>,
 ) {
-    if mode.enabled {
+    if *mode == RenderMode::Normals {
         for (entity, mut tonemapping) in &mut active {
             let orig = *tonemapping;
             *tonemapping = Tonemapping::None;
@@ -222,7 +203,7 @@ mod tests {
             .init_asset::<StandardMaterial>()
             .init_asset::<NormalsMaterial>();
 
-        app.init_resource::<NormalsMode>()
+        app.init_resource::<RenderMode>()
             .add_systems(Startup, init_normals)
             .add_systems(Update, (sync_normals_materials, sync_normals_tonemapping));
 
@@ -249,7 +230,7 @@ mod tests {
         );
 
         // Enable normals mode: StandardMaterial is replaced with NormalsMaterial.
-        app.world_mut().resource_mut::<NormalsMode>().enabled = true;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Normals;
         app.update();
         assert!(
             app.world()
@@ -263,7 +244,7 @@ mod tests {
         );
 
         // Disable normals mode: original StandardMaterial is restored.
-        app.world_mut().resource_mut::<NormalsMode>().enabled = false;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Lit;
         app.update();
         assert_eq!(
             app.world()
