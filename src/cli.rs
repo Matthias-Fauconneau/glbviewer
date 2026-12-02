@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--albedo] [--ortho] [--scale <SCALE>] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <SIZE|WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--albedo] [--ortho] [--scale <SCALE>] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -368,12 +368,27 @@ fn parse_view_control(value: &str) -> Option<ViewControl> {
 }
 
 fn parse_size(value: &str) -> Option<RenderSize> {
-    let (width, height) = value.split_once('x')?;
-    let size = RenderSize {
-        width: width.parse().ok()?,
-        height: height.parse().ok()?,
-    };
-    (size.width > 0 && size.height > 0).then_some(size)
+    if let Some((width, height)) = value.split_once('x') {
+        Some(RenderSize {
+            width: parse_size_dimension(width)?,
+            height: parse_size_dimension(height)?,
+        })
+    } else {
+        let side = parse_size_dimension(value)?;
+        Some(RenderSize {
+            width: side,
+            height: side,
+        })
+    }
+}
+
+fn parse_size_dimension(value: &str) -> Option<u32> {
+    let parsed = meval::eval_str(value).ok()?;
+    (parsed.is_finite()
+        && parsed >= 1.0
+        && parsed <= u32::MAX as f64
+        && parsed.fract() == 0.0)
+        .then_some(parsed as u32)
 }
 
 fn parse_scale(value: &str) -> Option<f32> {
@@ -903,10 +918,75 @@ mod tests {
             ]),
             Err(CliError::Usage)
         ));
+        for invalid in ["0", "-512", "1/0", "0/0", "100.5", "2^32", "abc", "", "10x20x30"] {
+            assert!(matches!(
+                parse([
+                    OsString::from("--output"),
+                    OsString::from("out.png"),
+                    OsString::from("--size"),
+                    OsString::from(invalid),
+                    model.clone()
+                ]),
+                Err(CliError::Usage)
+            ));
+        }
         assert!(matches!(
             parse([OsString::from("--size"), OsString::from("10x10"), model]),
             Err(CliError::Usage)
         ));
+    }
+
+    #[test]
+    fn parses_square_and_expression_sizes() {
+        let model = valid_model().into_os_string();
+
+        let square = parse([
+            OsString::from("--output"),
+            OsString::from("out.png"),
+            OsString::from("--size"),
+            OsString::from("512"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            square.size,
+            RenderSize {
+                width: 512,
+                height: 512,
+            }
+        );
+
+        let square_expr = parse([
+            OsString::from("--output"),
+            OsString::from("out.png"),
+            OsString::from("--size"),
+            OsString::from("2^10"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            square_expr.size,
+            RenderSize {
+                width: 1024,
+                height: 1024,
+            }
+        );
+
+        let rect_expr = parse([
+            OsString::from("--output"),
+            OsString::from("out.png"),
+            OsString::from("--size"),
+            OsString::from("1920/2x1080/2"),
+            model,
+        ])
+        .unwrap();
+        assert_eq!(
+            rect_expr.size,
+            RenderSize {
+                width: 960,
+                height: 540,
+            }
+        );
     }
 
     #[test]

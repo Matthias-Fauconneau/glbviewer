@@ -28,8 +28,9 @@ glbviewer --output cube.png examples/cube.gltf
 ```
 
 The app takes exactly one model path. `--output <file.png>` saves one render
-without opening a window; `--size <WIDTHxHEIGHT>` sets its dimensions and
-defaults to `1920x1080`. `--view <VIEW>` sets the initial camera/view
+without opening a window; `--size <SIZE|WIDTHxHEIGHT>` sets its dimensions
+(a single value produces a square output, and simple math expressions like
+`2^10` or `1920/2x1080/2` are accepted) and defaults to `1920x1080`. `--view <VIEW>` sets the initial camera/view
 orientation (for either the interactive window or `--output`): a preset
 (`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`/`isometric`) or
 `<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). `--light <YAW,PITCH>`
