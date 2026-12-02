@@ -8,6 +8,7 @@ use bevy::{
 };
 
 use crate::{
+    albedo::AlbedoMode,
     camera::{self, Zoom},
     cli::{CliOptions, ViewControl},
     model::ModelBounds,
@@ -42,6 +43,7 @@ impl Plugin for ControlsPlugin {
                     toggle_uv_grid,
                     toggle_normals,
                     toggle_world_y,
+                    toggle_albedo,
                 ),
             );
     }
@@ -148,6 +150,7 @@ fn toggle_uv_grid(
     uv_grid: Option<ResMut<UvGridMode>>,
     normals: Option<ResMut<NormalsMode>>,
     world_y: Option<ResMut<WorldYMode>>,
+    albedo: Option<ResMut<AlbedoMode>>,
 ) {
     if keys.just_pressed(KeyCode::KeyU)
         && let Some(mut uv_grid) = uv_grid
@@ -160,6 +163,9 @@ fn toggle_uv_grid(
             if let Some(mut world_y) = world_y {
                 world_y.enabled = false;
             }
+            if let Some(mut albedo) = albedo {
+                albedo.enabled = false;
+            }
         }
     }
 }
@@ -170,6 +176,7 @@ fn toggle_normals(
     normals: Option<ResMut<NormalsMode>>,
     uv_grid: Option<ResMut<UvGridMode>>,
     world_y: Option<ResMut<WorldYMode>>,
+    albedo: Option<ResMut<AlbedoMode>>,
 ) {
     if keys.just_pressed(KeyCode::KeyN)
         && let Some(mut normals) = normals
@@ -182,6 +189,9 @@ fn toggle_normals(
             if let Some(mut world_y) = world_y {
                 world_y.enabled = false;
             }
+            if let Some(mut albedo) = albedo {
+                albedo.enabled = false;
+            }
         }
     }
 }
@@ -192,6 +202,7 @@ fn toggle_world_y(
     world_y: Option<ResMut<WorldYMode>>,
     uv_grid: Option<ResMut<UvGridMode>>,
     normals: Option<ResMut<NormalsMode>>,
+    albedo: Option<ResMut<AlbedoMode>>,
 ) {
     if keys.just_pressed(KeyCode::KeyY)
         && let Some(mut world_y) = world_y
@@ -203,6 +214,35 @@ fn toggle_world_y(
             }
             if let Some(mut normals) = normals {
                 normals.enabled = false;
+            }
+            if let Some(mut albedo) = albedo {
+                albedo.enabled = false;
+            }
+        }
+    }
+}
+
+/// Pressing A toggles the unlit albedo (base color) mode.
+fn toggle_albedo(
+    keys: Res<ButtonInput<KeyCode>>,
+    albedo: Option<ResMut<AlbedoMode>>,
+    uv_grid: Option<ResMut<UvGridMode>>,
+    normals: Option<ResMut<NormalsMode>>,
+    world_y: Option<ResMut<WorldYMode>>,
+) {
+    if keys.just_pressed(KeyCode::KeyA)
+        && let Some(mut albedo) = albedo
+    {
+        albedo.toggle();
+        if albedo.enabled {
+            if let Some(mut uv_grid) = uv_grid {
+                uv_grid.enabled = false;
+            }
+            if let Some(mut normals) = normals {
+                normals.enabled = false;
+            }
+            if let Some(mut world_y) = world_y {
+                world_y.enabled = false;
             }
         }
     }
@@ -465,6 +505,51 @@ mod tests {
         assert!(!app.world().resource::<WorldYMode>().enabled);
     }
 
+    #[test]
+    fn a_key_toggles_albedo_mode_and_disables_other_modes() {
+        let mut app = app();
+        app.init_resource::<AlbedoMode>()
+            .init_resource::<WorldYMode>()
+            .init_resource::<NormalsMode>()
+            .init_resource::<UvGridMode>();
+        app.world_mut().resource_mut::<NormalsMode>().enabled = true;
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyA,
+            logical_key: Key::Character("a".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(app.world().resource::<AlbedoMode>().enabled);
+        assert!(!app.world().resource::<NormalsMode>().enabled);
+        assert!(!app.world().resource::<WorldYMode>().enabled);
+        assert!(!app.world().resource::<UvGridMode>().enabled);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyA,
+            logical_key: Key::Character("a".into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::KeyA,
+            logical_key: Key::Character("a".into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert!(!app.world().resource::<AlbedoMode>().enabled);
+    }
+
     fn drag_left(app: &mut App, delta: Vec2) {
         app.world_mut().write_message(MouseButtonInput {
             button: MouseButton::Left,
@@ -570,6 +655,7 @@ mod tests {
             uv_grid: false,
             normals: false,
             world_y: false,
+            albedo: false,
             ortho: true,
         })
         .add_plugins((

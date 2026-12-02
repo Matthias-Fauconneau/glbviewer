@@ -103,6 +103,7 @@ mod tests {
             uv_grid: false,
             normals: false,
             world_y: false,
+            albedo: false,
             ortho: false,
         })
         .add_plugins(TransformPlugin)

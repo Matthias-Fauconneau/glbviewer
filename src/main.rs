@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+mod albedo;
 mod camera;
 mod cli;
 mod controls;
@@ -98,6 +99,7 @@ fn main() -> AppExit {
         normals::NormalsPlugin,
         uv_grid::UvGridPlugin,
         world_y::WorldYPlugin,
+        albedo::AlbedoPlugin,
     ));
     app.run()
 }

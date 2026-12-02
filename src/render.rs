@@ -20,6 +20,7 @@ use bevy::{
 };
 
 use crate::{
+    albedo::AlbedoSyncSet,
     camera::{self, CaptureTarget},
     cli::CliOptions,
     lighting,
@@ -39,7 +40,8 @@ impl Plugin for CapturePlugin {
                 .after(camera::frame_model)
                 .after(lighting::fit_shadows)
                 .after(NormalsSyncSet)
-                .after(WorldYSyncSet),
+                .after(WorldYSyncSet)
+                .after(AlbedoSyncSet),
         );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
@@ -341,6 +343,7 @@ mod tests {
                 uv_grid: false,
                 normals: false,
                 world_y: false,
+                albedo: false,
                 ortho: false,
             })
             .add_plugins(CapturePlugin);

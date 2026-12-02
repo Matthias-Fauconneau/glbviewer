@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--ortho] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--albedo] [--ortho] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,6 +96,7 @@ pub struct CliOptions {
     pub uv_grid: bool,
     pub normals: bool,
     pub world_y: bool,
+    pub albedo: bool,
     pub ortho: bool,
 }
 
@@ -154,6 +155,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut uv_grid = false;
     let mut normals = false;
     let mut world_y = false;
+    let mut albedo = false;
     let mut ortho = false;
     let mut options_ended = false;
 
@@ -250,6 +252,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--albedo" {
+            if albedo {
+                return Err(CliError::Usage);
+            }
+            albedo = true;
+            continue;
+        }
+
         if !options_ended && arg == "--ortho" {
             if ortho {
                 return Err(CliError::Usage);
@@ -267,7 +277,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     }
 
     let model = model.ok_or(CliError::Usage)?;
-    let mode_count = u8::from(uv_grid) + u8::from(normals) + u8::from(world_y);
+    let mode_count =
+        u8::from(uv_grid) + u8::from(normals) + u8::from(world_y) + u8::from(albedo);
     if (size.is_some() && output.is_none()) || mode_count > 1 {
         return Err(CliError::Usage);
     }
@@ -283,6 +294,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         uv_grid,
         normals,
         world_y,
+        albedo,
         ortho,
     })
 }
@@ -593,6 +605,39 @@ mod tests {
             ]),
             Err(CliError::Usage)
         ));
+    }
+
+    #[test]
+    fn parses_albedo_and_rejects_duplicate_or_conflicting_modes() {
+        let model = valid_model().into_os_string();
+        let options = parse([OsString::from("--albedo"), model.clone()]).unwrap();
+        assert!(options.albedo);
+        assert!(!options.uv_grid);
+        assert!(!options.normals);
+        assert!(!options.world_y);
+
+        let options_after = parse([model.clone(), OsString::from("--albedo")]).unwrap();
+        assert!(options_after.albedo);
+
+        assert!(matches!(
+            parse([
+                OsString::from("--albedo"),
+                OsString::from("--albedo"),
+                model.clone(),
+            ]),
+            Err(CliError::Usage)
+        ));
+
+        for other in ["--uv-grid", "--normals", "--world-y"] {
+            assert!(matches!(
+                parse([
+                    OsString::from(other),
+                    OsString::from("--albedo"),
+                    model.clone(),
+                ]),
+                Err(CliError::Usage)
+            ));
+        }
     }
 
     #[test]
