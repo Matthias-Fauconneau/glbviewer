@@ -1,6 +1,11 @@
 //! Loading the glTF file, spawning its scene and measuring its bounds.
 
-use bevy::{asset::LoadState, camera::primitives::Aabb, math::Affine3A, prelude::*};
+use bevy::{
+    asset::{LoadState, RecursiveDependencyLoadState},
+    camera::primitives::Aabb,
+    math::Affine3A,
+    prelude::*,
+};
 
 use crate::cli::CliOptions;
 
@@ -18,6 +23,7 @@ impl Plugin for ModelPlugin {
                 Update,
                 (
                     spawn_scene.run_if(resource_exists::<PendingModel>),
+                    check_model_dependencies.run_if(not(resource_exists::<ModelAssetsLoaded>)),
                     measure_model.run_if(not(resource_exists::<ModelBounds>)),
                 )
                     .chain(),
@@ -40,12 +46,21 @@ pub struct ModelBounds {
     pub radius: f32,
 }
 
+/// Inserted once the glTF asset and all of its recursive dependencies
+/// (buffers, textures, materials, scenes) have finished loading.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModelAssetsLoaded;
+
 #[derive(Resource)]
 struct ModelFile(String);
 
 /// The glTF file while it is loading.
 #[derive(Resource)]
 struct PendingModel(Handle<Gltf>);
+
+/// Retained until all recursive dependencies of the glTF have finished loading.
+#[derive(Resource)]
+struct ModelHandle(Handle<Gltf>);
 
 fn load_model(
     mut commands: Commands,
@@ -61,7 +76,9 @@ fn load_model(
         Transform::from_rotation(rotation),
         Visibility::default(),
     ));
-    commands.insert_resource(PendingModel(asset_server.load(file.0.clone())));
+    let handle = asset_server.load(file.0.clone());
+    commands.insert_resource(PendingModel(handle.clone()));
+    commands.insert_resource(ModelHandle(handle));
 }
 
 /// Waits for the glTF to load, then spawns its default scene (or first scene
@@ -98,6 +115,30 @@ fn spawn_scene(
         Err(err) => {
             error!("failed to load {}: {err}", file.0);
             exit.write(AppExit::error());
+        }
+    }
+}
+
+/// Marks [`ModelAssetsLoaded`] once the glTF and all of its recursive
+/// dependencies (buffers, textures, materials) have finished loading.
+fn check_model_dependencies(
+    mut commands: Commands,
+    handle: Option<Res<ModelHandle>>,
+    asset_server: Res<AssetServer>,
+) {
+    let Some(handle) = handle else {
+        return;
+    };
+    match asset_server.recursive_dependency_load_state(&handle.0) {
+        RecursiveDependencyLoadState::NotLoaded | RecursiveDependencyLoadState::Loading => {}
+        RecursiveDependencyLoadState::Loaded => {
+            commands.insert_resource(ModelAssetsLoaded);
+            commands.remove_resource::<ModelHandle>();
+        }
+        RecursiveDependencyLoadState::Failed(err) => {
+            warn!("some model dependencies failed to load: {err}");
+            commands.insert_resource(ModelAssetsLoaded);
+            commands.remove_resource::<ModelHandle>();
         }
     }
 }

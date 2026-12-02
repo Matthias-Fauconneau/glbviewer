@@ -41,7 +41,7 @@ fn spawn_sun(mut commands: Commands) {
 
 /// The default shadow cascades are sized for large outdoor scenes; fit a
 /// single cascade tightly around the model for crisp shadows at any scale.
-fn fit_shadows(
+pub fn fit_shadows(
     mut commands: Commands,
     bounds: Res<ModelBounds>,
     sun: Single<Entity, With<DirectionalLight>>,

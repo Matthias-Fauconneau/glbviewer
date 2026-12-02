@@ -3,23 +3,65 @@
 use std::{
     fs::{self, OpenOptions},
     path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use bevy::{
     app::AppExit,
     prelude::*,
-    render::view::window::screenshot::{Screenshot, ScreenshotCaptured},
+    render::{
+        Render, RenderApp, RenderSystems,
+        render_resource::PipelineCache,
+        view::window::screenshot::{Screenshot, ScreenshotCaptured},
+    },
 };
 
-use crate::{camera::CaptureTarget, cli::CliOptions, model::ModelBounds};
-
-const PIPELINE_WARMUP_FRAMES: u16 = 60;
+use crate::{
+    camera::{self, CaptureTarget},
+    cli::CliOptions,
+    lighting,
+    model::{ModelAssetsLoaded, ModelBounds},
+};
 
 pub struct CapturePlugin;
 
 impl Plugin for CapturePlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Update, request_capture);
+        let readiness = CaptureReadiness::default();
+        app.insert_resource(readiness.clone()).add_systems(
+            Update,
+            request_capture
+                .after(camera::frame_model)
+                .after(lighting::fit_shadows),
+        );
+
+        if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
+            render_app
+                .insert_resource(readiness)
+                .add_systems(Render, check_pipelines_ready.in_set(RenderSystems::Cleanup));
+        }
+    }
+}
+
+/// Shared readiness flags between the main world and the render world.
+#[derive(Resource, Default, Clone)]
+struct CaptureReadiness {
+    /// Set by the main world once assets, bounds, camera framing, and lighting
+    /// are ready for extraction.
+    model_ready: Arc<AtomicBool>,
+    /// Set by the render world once all queued pipelines have finished compiling
+    /// after `model_ready` became true.
+    pipelines_ready: Arc<AtomicBool>,
+}
+
+fn check_pipelines_ready(pipeline_cache: Res<PipelineCache>, readiness: Res<CaptureReadiness>) {
+    if readiness.model_ready.load(Ordering::Acquire)
+        && pipeline_cache.waiting_pipelines().next().is_none()
+    {
+        readiness.pipelines_ready.store(true, Ordering::Release);
     }
 }
 
@@ -28,23 +70,29 @@ fn request_capture(
     options: Res<CliOptions>,
     target: Option<Res<CaptureTarget>>,
     bounds: Option<Res<ModelBounds>>,
-    mut capture_state: Local<CaptureState>,
+    assets_loaded: Option<Res<ModelAssetsLoaded>>,
+    readiness: Res<CaptureReadiness>,
+    mut requested: Local<bool>,
 ) {
-    if options.output.is_none() || target.is_none() || bounds.is_none() {
+    if *requested
+        || options.output.is_none()
+        || target.is_none()
+        || bounds.is_none()
+        || assets_loaded.is_none()
+    {
         return;
     }
 
-    if capture_state.requested {
+    // Signal the render world that the framed model and all its asset
+    // dependencies are ready to be extracted.
+    readiness.model_ready.store(true, Ordering::Release);
+
+    // Wait until the render world confirms all pipelines for the extracted
+    // scene have finished compiling.
+    if !readiness.pipelines_ready.load(Ordering::Acquire) {
         return;
     }
-    // Let asynchronously loaded materials and render pipelines settle before
-    // requesting the still. The first frame with model bounds may only clear
-    // the target while the relevant pipelines are still compiling.
-    capture_state.frames += 1;
-    if capture_state.frames < PIPELINE_WARMUP_FRAMES {
-        return;
-    }
-    capture_state.requested = true;
+    *requested = true;
 
     let path = options.output.clone().expect("checked above");
     commands
@@ -64,12 +112,6 @@ fn request_capture(
                 }
             },
         );
-}
-
-#[derive(Default)]
-struct CaptureState {
-    frames: u16,
-    requested: bool,
 }
 
 fn save_png(image: &Image, path: &Path) -> Result<(), Box<dyn std::error::Error>> {
@@ -112,5 +154,70 @@ mod tests {
         assert!(save_png(&image, &path).is_err());
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn capture_waits_for_assets_bounds_and_pipelines() {
+        use std::path::PathBuf;
+
+        use crate::cli::{ModelPath, RenderSize, ViewAngle, ViewControl};
+
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .insert_resource(CliOptions {
+                model: ModelPath {
+                    dir: ".".into(),
+                    file: "model.glb".into(),
+                },
+                output: Some(PathBuf::from("out.png")),
+                size: RenderSize::default(),
+                view: ViewAngle::default(),
+                view_control: ViewControl::default(),
+                uv_grid: false,
+            })
+            .add_plugins(CapturePlugin);
+
+        let target = app
+            .world_mut()
+            .resource_mut::<Assets<Image>>()
+            .add(Image::new_target_texture(
+                1,
+                1,
+                TextureFormat::Rgba8UnormSrgb,
+                None,
+            ));
+        app.insert_resource(CaptureTarget(target));
+
+        let mut screenshots = app.world_mut().query::<&Screenshot>();
+
+        // Without ModelBounds and ModelAssetsLoaded, nothing is signalled or spawned.
+        app.update();
+        assert!(!app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
+        assert_eq!(screenshots.iter(app.world()).count(), 0);
+
+        // With ModelBounds alone, still waits for ModelAssetsLoaded.
+        app.insert_resource(ModelBounds { radius: 1.0 });
+        app.update();
+        assert!(!app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
+        assert_eq!(screenshots.iter(app.world()).count(), 0);
+
+        // Once ModelAssetsLoaded is also present, model_ready is set, but still waits for pipelines.
+        app.insert_resource(ModelAssetsLoaded);
+        app.update();
+        assert!(app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
+        assert_eq!(screenshots.iter(app.world()).count(), 0);
+
+        // Once pipelines_ready is set, a single Screenshot entity is spawned.
+        app.world()
+            .resource::<CaptureReadiness>()
+            .pipelines_ready
+            .store(true, Ordering::Release);
+        app.update();
+        assert_eq!(screenshots.iter(app.world()).count(), 1);
+
+        // Subsequent updates do not spawn duplicate Screenshot entities.
+        app.update();
+        assert_eq!(screenshots.iter(app.world()).count(), 1);
     }
 }
