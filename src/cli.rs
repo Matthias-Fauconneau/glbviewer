@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--uv-grid] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--view-control <turntable|orbital>] [--uv-grid] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +54,16 @@ impl ViewAngle {
     }
 }
 
+/// How mouse-dragging rotates the model.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewControl {
+    /// Keeps the model's vertical axis upright (yaw around vertical axis, then pitch).
+    #[default]
+    Turntable,
+    /// Free rotation around the camera's world axes.
+    Orbital,
+}
+
 /// Parsed command-line options, independent of the argument parsing library.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct CliOptions {
@@ -61,6 +71,7 @@ pub struct CliOptions {
     pub output: Option<PathBuf>,
     pub size: RenderSize,
     pub view: ViewAngle,
+    pub view_control: ViewControl,
     pub uv_grid: bool,
 }
 
@@ -114,6 +125,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut output = None;
     let mut size = None;
     let mut view = None;
+    let mut view_control = None;
     let mut uv_grid = false;
     let mut options_ended = false;
 
@@ -164,6 +176,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--view-control" {
+            if view_control.is_some() {
+                return Err(CliError::Usage);
+            }
+            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
+                return Err(CliError::Usage);
+            };
+            view_control = Some(parse_view_control(&value).ok_or(CliError::Usage)?);
+            continue;
+        }
+
         if !options_ended && arg == "--uv-grid" {
             if uv_grid {
                 return Err(CliError::Usage);
@@ -191,6 +214,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         output,
         size: size.unwrap_or_default(),
         view: view.unwrap_or_default(),
+        view_control: view_control.unwrap_or_default(),
         uv_grid,
     })
 }
@@ -229,6 +253,14 @@ fn parse_view(value: &str) -> Option<ViewAngle> {
             (yaw_deg.is_finite() && pitch_deg.is_finite())
                 .then_some(ViewAngle { yaw_deg, pitch_deg })
         }
+    }
+}
+
+fn parse_view_control(value: &str) -> Option<ViewControl> {
+    match value.to_ascii_lowercase().as_str() {
+        "turntable" => Some(ViewControl::Turntable),
+        "orbital" => Some(ViewControl::Orbital),
+        _ => None,
     }
 }
 
@@ -354,7 +386,49 @@ mod tests {
         assert_eq!(options.output, None);
         assert_eq!(options.size, RenderSize::default());
         assert_eq!(options.view, ViewAngle::default());
+        assert_eq!(options.view_control, ViewControl::Turntable);
         assert!(!options.uv_grid);
+    }
+
+    #[test]
+    fn parses_view_control_and_rejects_invalid_or_duplicate() {
+        let model = valid_model().into_os_string();
+
+        let orbital = parse([
+            OsString::from("--view-control"),
+            OsString::from("orbital"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(orbital.view_control, ViewControl::Orbital);
+
+        let turntable = parse([
+            model.clone(),
+            OsString::from("--view-control"),
+            OsString::from("TURNTABLE"),
+        ])
+        .unwrap();
+        assert_eq!(turntable.view_control, ViewControl::Turntable);
+
+        assert!(matches!(
+            parse([
+                OsString::from("--view-control"),
+                OsString::from("trackball"),
+                model.clone(),
+            ]),
+            Err(CliError::Usage)
+        ));
+
+        assert!(matches!(
+            parse([
+                OsString::from("--view-control"),
+                OsString::from("turntable"),
+                OsString::from("--view-control"),
+                OsString::from("orbital"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
     }
 
     #[test]

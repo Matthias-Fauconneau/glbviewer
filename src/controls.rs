@@ -1,5 +1,7 @@
 //! Mouse and keyboard controls.
 
+use std::f32::consts::FRAC_PI_2;
+
 use bevy::{
     input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel},
     prelude::*,
@@ -7,6 +9,7 @@ use bevy::{
 
 use crate::{
     camera::{self, Zoom},
+    cli::{CliOptions, ViewControl},
     model::Pivot,
     uv_grid::UvGridMode,
 };
@@ -25,31 +28,88 @@ pub struct ControlsPlugin;
 
 impl Plugin for ControlsPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(
-            Update,
-            (
-                rotate_model,
-                zoom_view.before(camera::apply_zoom),
-                toggle_uv_grid,
-            ),
-        );
+        app.init_resource::<ViewControl>()
+            .init_resource::<TurntableAngles>()
+            .add_systems(Startup, init_controls)
+            .add_systems(
+                Update,
+                (
+                    toggle_view_control,
+                    rotate_model.after(toggle_view_control),
+                    zoom_view.before(camera::apply_zoom),
+                    toggle_uv_grid,
+                ),
+            );
     }
 }
 
-/// Left-drag rotates the model: horizontal motion spins it around the world
-/// Y axis, vertical motion tilts it around the world X axis (the camera's
-/// horizontal axis, as the camera looks down -Z).
+/// Yaw and pitch angles (radians) used in turntable mode so the model's
+/// vertical axis never rolls.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+struct TurntableAngles {
+    yaw: f32,
+    pitch: f32,
+}
+
+impl TurntableAngles {
+    fn rotation(self) -> Quat {
+        Quat::from_rotation_x(self.pitch) * Quat::from_rotation_y(self.yaw)
+    }
+
+    fn from_rotation(rotation: Quat) -> Self {
+        let (pitch, yaw, _) = rotation.to_euler(EulerRot::XYZ);
+        Self {
+            yaw,
+            pitch: pitch.clamp(-FRAC_PI_2, FRAC_PI_2),
+        }
+    }
+}
+
+fn init_controls(
+    options: Option<Res<CliOptions>>,
+    mut view_control: ResMut<ViewControl>,
+    mut turntable: ResMut<TurntableAngles>,
+) {
+    let Some(options) = options else {
+        return;
+    };
+    *view_control = options.view_control;
+    turntable.yaw = -options.view.yaw_deg.to_radians();
+    turntable.pitch = options
+        .view
+        .pitch_deg
+        .to_radians()
+        .clamp(-FRAC_PI_2, FRAC_PI_2);
+}
+
+/// Left-drag rotates the model using the active [`ViewControl`] mode:
+/// - Turntable (default): horizontal motion spins around the model's vertical
+///   axis (yaw) and vertical motion tilts around the camera's horizontal axis
+///   (pitch, clamped to ±90°), keeping the vertical axis upright without roll.
+/// - Orbital: both horizontal and vertical motion rotate around the world Y
+///   and X axes relative to the current orientation.
 fn rotate_model(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
+    view_control: Res<ViewControl>,
+    mut turntable: ResMut<TurntableAngles>,
     mut pivot: Single<&mut Transform, With<Pivot>>,
 ) {
     if !buttons.pressed(MouseButton::Left) || motion.delta == Vec2::ZERO {
         return;
     }
     let delta = motion.delta * ROTATE_SPEED;
-    pivot.rotation =
-        Quat::from_rotation_y(delta.x) * Quat::from_rotation_x(delta.y) * pivot.rotation;
+    match *view_control {
+        ViewControl::Turntable => {
+            turntable.yaw += delta.x;
+            turntable.pitch = (turntable.pitch + delta.y).clamp(-FRAC_PI_2, FRAC_PI_2);
+            pivot.rotation = turntable.rotation();
+        }
+        ViewControl::Orbital => {
+            pivot.rotation =
+                Quat::from_rotation_y(delta.x) * Quat::from_rotation_x(delta.y) * pivot.rotation;
+        }
+    }
 }
 
 /// Scrolling up zooms in and scrolling down zooms out; Backspace resets the
@@ -83,6 +143,28 @@ fn toggle_uv_grid(keys: Res<ButtonInput<KeyCode>>, uv_grid: Option<ResMut<UvGrid
     }
 }
 
+/// Pressing T toggles between turntable and orbital view control.
+fn toggle_view_control(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut view_control: ResMut<ViewControl>,
+    mut turntable: ResMut<TurntableAngles>,
+    mut pivot: Option<Single<&mut Transform, With<Pivot>>>,
+) {
+    if !keys.just_pressed(KeyCode::KeyT) {
+        return;
+    }
+    *view_control = match *view_control {
+        ViewControl::Turntable => ViewControl::Orbital,
+        ViewControl::Orbital => {
+            if let Some(pivot) = pivot.as_deref_mut() {
+                *turntable = TurntableAngles::from_rotation(pivot.rotation);
+                pivot.rotation = turntable.rotation();
+            }
+            ViewControl::Turntable
+        }
+    };
+}
+
 /// A scroll of `delta` in the given `unit`, in lines.
 fn scroll_lines(unit: MouseScrollUnit, delta: f32) -> f32 {
     match unit {
@@ -93,9 +175,12 @@ fn scroll_lines(unit: MouseScrollUnit, delta: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_4;
+
     use bevy::input::{
         ButtonState, InputPlugin,
         keyboard::{Key, KeyboardInput},
+        mouse::{MouseButtonInput, MouseMotion},
         touch::TouchPhase,
     };
 
@@ -224,5 +309,94 @@ mod tests {
         });
         app.update();
         assert!(!app.world().resource::<UvGridMode>().enabled);
+    }
+
+    fn drag_left(app: &mut App, delta: Vec2) {
+        app.world_mut().write_message(MouseButtonInput {
+            button: MouseButton::Left,
+            state: ButtonState::Pressed,
+            window: Entity::PLACEHOLDER,
+        });
+        app.world_mut().write_message(MouseMotion { delta });
+        app.update();
+    }
+
+    fn press_key(app: &mut App, key_code: KeyCode, ch: &str) {
+        app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key: Key::Character(ch.into()),
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        app.world_mut().write_message(KeyboardInput {
+            key_code,
+            logical_key: Key::Character(ch.into()),
+            state: ButtonState::Released,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+    }
+
+    fn pivot_rotation(app: &mut App) -> Quat {
+        let mut query = app.world_mut().query_filtered::<&Transform, With<Pivot>>();
+        query.single(app.world()).unwrap().rotation
+    }
+
+    #[test]
+    fn turntable_is_default_and_keeps_vertical_axis_upright() {
+        let mut app = app();
+        assert_eq!(
+            *app.world().resource::<ViewControl>(),
+            ViewControl::Turntable
+        );
+        app.world_mut().spawn((Pivot, Transform::IDENTITY));
+
+        // Pitch down 45 deg, then yaw right 90 deg.
+        drag_left(&mut app, Vec2::new(0.0, FRAC_PI_4 / ROTATE_SPEED));
+        drag_left(&mut app, Vec2::new(FRAC_PI_2 / ROTATE_SPEED, 0.0));
+
+        let rot = pivot_rotation(&mut app);
+        let up = rot * Vec3::Y;
+        assert!(up.x.abs() < 1e-5, "expected no roll, got up={up:?}");
+
+        // Pitch is clamped to [-PI/2, PI/2].
+        drag_left(&mut app, Vec2::new(0.0, 10.0 / ROTATE_SPEED));
+        assert!((app.world().resource::<TurntableAngles>().pitch - FRAC_PI_2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn orbital_mode_rotates_around_world_axes_and_t_key_toggles() {
+        let mut app = app();
+        app.world_mut().spawn((Pivot, Transform::IDENTITY));
+
+        press_key(&mut app, KeyCode::KeyT, "t");
+        assert_eq!(*app.world().resource::<ViewControl>(), ViewControl::Orbital);
+
+        // Pitch 45 deg then yaw 90 deg around world axes tilts the local Y axis sideways.
+        drag_left(&mut app, Vec2::new(0.0, FRAC_PI_4 / ROTATE_SPEED));
+        drag_left(&mut app, Vec2::new(FRAC_PI_2 / ROTATE_SPEED, 0.0));
+
+        let orbital_up = pivot_rotation(&mut app) * Vec3::Y;
+        assert!(
+            orbital_up.x.abs() > 0.5,
+            "expected orbital rotation to tilt local Y into X, got {orbital_up:?}"
+        );
+
+        // Toggling back to turntable removes roll.
+        press_key(&mut app, KeyCode::KeyT, "t");
+        assert_eq!(
+            *app.world().resource::<ViewControl>(),
+            ViewControl::Turntable
+        );
+        let turntable_up = pivot_rotation(&mut app) * Vec3::Y;
+        assert!(
+            turntable_up.x.abs() < 1e-5,
+            "expected turntable toggle to clear roll, got {turntable_up:?}"
+        );
     }
 }

@@ -14,6 +14,7 @@ The model is centred and framed automatically, lit by a single shadow-casting
 glbviewer path/to/model.glb
 glbviewer path/to/model.gltf
 glbviewer --view iso path/to/model.glb
+glbviewer --view-control orbital path/to/model.glb
 glbviewer --uv-grid path/to/model.glb
 glbviewer --output render.png path/to/model.glb
 glbviewer --output render.png --size 1600x900 --view 45,35 path/to/model.gltf
@@ -25,7 +26,9 @@ without opening a window; `--size <WIDTHxHEIGHT>` sets its dimensions and
 defaults to `1920x1080`. `--view <VIEW>` sets the initial camera/view
 orientation (for either the interactive window or `--output`): a preset
 (`front`, `back`, `left`, `right`, `top`, `bottom`, `iso`/`isometric`) or
-`<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). `--uv-grid` starts
+`<yaw>,<pitch>` in degrees (default `front`, i.e. `0,0`). `--view-control <MODE>`
+sets how mouse-dragging rotates the model (`turntable`, the default, or
+`orbital`). `--uv-grid` starts
 in UV test/debug grid mode, replacing model textures with a generated UV grid.
 Saved renders have a
 transparent background. Existing output files are not overwritten. Options can
@@ -71,6 +74,7 @@ glbviewer --view -30,45 path/to/model.glb
 | Left-drag up/down                  | Tilt the model towards/away from you    |
 | Scroll wheel / two-finger scroll   | Zoom in and out                         |
 | Backspace                          | Reset the zoom                          |
+| T                                  | Toggle turntable / orbital view control |
 | U                                  | Toggle UV test/debug grid mode          |
 
 Only the first scene in the file (`Scene0`) is shown.
