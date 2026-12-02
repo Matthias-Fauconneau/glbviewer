@@ -105,6 +105,7 @@ mod tests {
             world_y: false,
             albedo: false,
             ortho: false,
+            scale: None,
         })
         .add_plugins(TransformPlugin)
         .add_systems(Startup, spawn_sun);

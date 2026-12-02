@@ -21,6 +21,7 @@ glbviewer --normals path/to/model.glb
 glbviewer --world-y path/to/model.glb
 glbviewer --albedo path/to/model.glb
 glbviewer --ortho path/to/model.glb
+glbviewer --ortho --scale 1/6 path/to/model.glb
 glbviewer --output render.png path/to/model.glb
 glbviewer --output render.png --size 1600x900 --view 45,35 path/to/model.gltf
 glbviewer --output cube.png examples/cube.gltf
@@ -45,7 +46,8 @@ in UV test/debug grid mode, replacing model textures with a generated UV grid.
 `--albedo` renders flat unlit albedo (base color) without lighting or tone
 mapping.
 `--ortho` uses an orthographic projection instead of the default perspective
-camera.
+camera. `--scale <SCALE>` sets an explicit view scale (accepting simple math
+expressions like `1/6`) and disables automatic model-size fitting.
 Saved renders have a
 transparent background. Existing output files are not overwritten. Options can
 appear before or after the model path. A `.gltf` file can reference external

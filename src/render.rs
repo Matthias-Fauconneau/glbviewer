@@ -345,6 +345,7 @@ mod tests {
                 world_y: false,
                 albedo: false,
                 ortho: false,
+                scale: None,
             })
             .add_plugins(CapturePlugin);
 

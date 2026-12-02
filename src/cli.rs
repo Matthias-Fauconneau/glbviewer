@@ -3,7 +3,7 @@
 use bevy::prelude::{Quat, Resource};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
-pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--albedo] [--ortho] <path/to/model.glb|.gltf>";
+pub const USAGE: &str = "usage: glbviewer [--output <file.png>] [--size <WIDTHxHEIGHT>] [--view <VIEW>] [--light <YAW,PITCH>] [--view-control <turntable|orbital>] [--uv-grid] [--normals] [--world-y] [--albedo] [--ortho] [--scale <SCALE>] <path/to/model.glb|.gltf>";
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,6 +98,7 @@ pub struct CliOptions {
     pub world_y: bool,
     pub albedo: bool,
     pub ortho: bool,
+    pub scale: Option<f32>,
 }
 
 #[derive(Debug)]
@@ -157,6 +158,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let mut world_y = false;
     let mut albedo = false;
     let mut ortho = false;
+    let mut scale = None;
     let mut options_ended = false;
 
     while let Some(arg) = args.next() {
@@ -268,6 +270,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
             continue;
         }
 
+        if !options_ended && arg == "--scale" {
+            if scale.is_some() {
+                return Err(CliError::Usage);
+            }
+            let Some(value) = args.next().and_then(|value| value.into_string().ok()) else {
+                return Err(CliError::Usage);
+            };
+            scale = Some(parse_scale(&value).ok_or(CliError::Usage)?);
+            continue;
+        }
+
         if !options_ended && arg.to_string_lossy().starts_with('-') {
             return Err(CliError::Usage);
         }
@@ -296,6 +309,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         world_y,
         albedo,
         ortho,
+        scale,
     })
 }
 
@@ -360,6 +374,11 @@ fn parse_size(value: &str) -> Option<RenderSize> {
         height: height.parse().ok()?,
     };
     (size.width > 0 && size.height > 0).then_some(size)
+}
+
+fn parse_scale(value: &str) -> Option<f32> {
+    let parsed = meval::eval_str(value).ok()? as f32;
+    (parsed.is_finite() && parsed > 0.0).then_some(parsed)
 }
 
 fn resolve_model(path: PathBuf) -> Result<ModelPath, CliError> {
@@ -480,6 +499,7 @@ mod tests {
         assert!(!options.uv_grid);
         assert!(!options.normals);
         assert!(!options.ortho);
+        assert_eq!(options.scale, None);
     }
 
     #[test]
@@ -653,6 +673,49 @@ mod tests {
             parse([
                 OsString::from("--ortho"),
                 OsString::from("--ortho"),
+                model,
+            ]),
+            Err(CliError::Usage)
+        ));
+    }
+
+    #[test]
+    fn parses_scale_expressions_and_rejects_invalid_or_duplicate() {
+        let model = valid_model().into_os_string();
+
+        let fraction = parse([
+            OsString::from("--scale"),
+            OsString::from("1/6"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert!((fraction.scale.unwrap() - 1.0 / 6.0).abs() < 1e-6);
+
+        let expr = parse([
+            model.clone(),
+            OsString::from("--scale"),
+            OsString::from("(1 + 2) / 4"),
+        ])
+        .unwrap();
+        assert!((expr.scale.unwrap() - 0.75).abs() < 1e-6);
+
+        for invalid in ["0", "-1", "1/0", "0/0", "abc", ""] {
+            assert!(matches!(
+                parse([
+                    OsString::from("--scale"),
+                    OsString::from(invalid),
+                    model.clone(),
+                ]),
+                Err(CliError::Usage)
+            ));
+        }
+
+        assert!(matches!(
+            parse([
+                OsString::from("--scale"),
+                OsString::from("1"),
+                OsString::from("--scale"),
+                OsString::from("2"),
                 model,
             ]),
             Err(CliError::Usage)

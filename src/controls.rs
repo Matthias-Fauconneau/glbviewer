@@ -657,6 +657,7 @@ mod tests {
             world_y: false,
             albedo: false,
             ortho: true,
+            scale: None,
         })
         .add_plugins((
             MinimalPlugins,

@@ -127,22 +127,34 @@ fn spawn_camera(
 }
 
 /// Moves the camera along +Z from the model's centre until the model fits the
-/// unzoomed view.
+/// unzoomed view, or uses `--scale` directly when specified (disabling autofit).
 pub fn frame_model(
     bounds: Res<ModelBounds>,
     mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
     options: Option<Res<CliOptions>>,
 ) {
-    let size = options.map_or_else(RenderSize::default, |options| options.size);
+    let size = options
+        .as_deref()
+        .map_or_else(RenderSize::default, |options| options.size);
+    let scale = options.as_deref().and_then(|options| options.scale);
     let aspect = size.width as f32 / size.height as f32;
-    let distance = fit_distance(bounds.radius, FOV, aspect);
+    let fit_dist = fit_distance(bounds.radius, FOV, aspect);
     let (transform, projection) = &mut *camera;
     let rotation = transform.rotation;
+    let is_ortho = matches!(&**projection, Projection::Orthographic(_));
+    let distance = match (scale, is_ortho) {
+        // In orthographic projection, distance doesn't affect apparent size;
+        // keep the camera outside the model's bounding sphere so it isn't clipped.
+        (Some(_), true) | (None, _) => fit_dist,
+        // In perspective projection with an explicit scale, frame a unit
+        // diameter (1 / scale) rather than autofitting to `bounds.radius`.
+        (Some(scale), false) => fit_distance(0.5 / scale, FOV, aspect),
+    };
     **transform =
         Transform::from_translation(bounds.center + rotation * Vec3::new(0.0, 0.0, distance))
             .with_rotation(rotation);
     if let Projection::Orthographic(orthographic) = &mut **projection {
-        let diameter = 2.0 * bounds.radius * FRAME_MARGIN;
+        let diameter = scale.map_or(2.0 * bounds.radius * FRAME_MARGIN, |scale| 1.0 / scale);
         orthographic.scaling_mode = ScalingMode::AutoMin {
             min_width: diameter,
             min_height: diameter,
@@ -269,6 +281,7 @@ mod tests {
             world_y: false,
             albedo: false,
             ortho: true,
+            scale: None,
         })
         .add_plugins((MinimalPlugins, CameraPlugin));
 
@@ -305,5 +318,78 @@ mod tests {
             panic!("camera is not orthographic");
         };
         assert!((ortho.scale - 0.25).abs() < 1e-6);
+    }
+
+    #[test]
+    fn scale_disables_autofit_for_ortho_and_perspective() {
+        use crate::cli::{ModelPath, ViewAngle, ViewControl};
+
+        let make_options = |ortho: bool, scale: f32| CliOptions {
+            model: ModelPath {
+                dir: ".".into(),
+                file: "model.glb".into(),
+            },
+            output: None,
+            size: RenderSize::default(),
+            view: ViewAngle::default(),
+            light: None,
+            view_control: ViewControl::default(),
+            uv_grid: false,
+            normals: false,
+            world_y: false,
+            albedo: false,
+            ortho,
+            scale: Some(scale),
+        };
+
+        // Orthographic: scaling mode uses 1 / scale regardless of model radius.
+        for radius in [1.0, 500.0] {
+            let mut app = App::new();
+            app.insert_resource(make_options(true, 1.0 / 6.0))
+                .add_plugins((MinimalPlugins, CameraPlugin));
+            app.update();
+            app.insert_resource(ModelBounds {
+                center: Vec3::ZERO,
+                radius,
+            });
+            app.update();
+
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&Projection, With<Camera3d>>();
+            let Projection::Orthographic(ortho) = query.single(app.world()).unwrap() else {
+                panic!("camera is not orthographic");
+            };
+            assert!(matches!(
+                ortho.scaling_mode,
+                ScalingMode::AutoMin {
+                    min_width,
+                    min_height,
+                } if (min_width - 6.0).abs() < 1e-4 && (min_height - 6.0).abs() < 1e-4
+            ));
+        }
+
+        // Perspective: camera distance depends on scale, not model radius.
+        let mut distances = Vec::new();
+        for radius in [1.0, 500.0] {
+            let mut app = App::new();
+            app.insert_resource(make_options(false, 1.0 / 6.0))
+                .add_plugins((MinimalPlugins, CameraPlugin));
+            app.update();
+            app.insert_resource(ModelBounds {
+                center: Vec3::ZERO,
+                radius,
+            });
+            app.update();
+
+            let mut query = app
+                .world_mut()
+                .query_filtered::<&Transform, With<Camera3d>>();
+            let transform = query.single(app.world()).unwrap();
+            distances.push(transform.translation.z);
+        }
+        assert!((distances[0] - distances[1]).abs() < 1e-6);
+        let expected_distance = fit_distance(3.0, FOV, 16.0 / 9.0);
+        assert!((distances[0] - expected_distance).abs() < 1e-4);
     }
 }
