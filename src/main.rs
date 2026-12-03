@@ -10,6 +10,7 @@ mod lighting;
 mod model;
 mod normals;
 mod render;
+mod shadow;
 mod texture_ext;
 mod uv_grid;
 mod world_y;
@@ -106,6 +107,7 @@ fn main() -> AppExit {
         uv_grid::UvGridPlugin,
         world_y::WorldYPlugin,
         albedo::AlbedoPlugin,
+        shadow::ShadowPlugin,
     ));
     app.run()
 }

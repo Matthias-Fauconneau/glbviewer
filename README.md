@@ -20,6 +20,7 @@ glbviewer --mode uv-grid path/to/model.glb
 glbviewer --mode normals path/to/model.glb
 glbviewer --mode world-y path/to/model.glb
 glbviewer --mode albedo path/to/model.glb
+glbviewer --mode shadow path/to/model.glb
 glbviewer --ortho path/to/model.glb
 glbviewer --ortho --scale 1/6 path/to/model.glb
 glbviewer --output render.png path/to/model.glb
@@ -76,6 +77,7 @@ glbviewer --view -30,45 path/to/model.glb
 | N                                  | Toggle world-space surface normals mode |
 | Y                                  | Toggle world-space Y height mode        |
 | A                                  | Toggle unlit albedo (base color) mode   |
+| S                                  | Toggle directional sun shadow pass mode |
 
 Only the first scene in the file (`Scene0`) is shown.
 

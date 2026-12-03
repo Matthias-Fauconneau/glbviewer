@@ -137,16 +137,17 @@ fn zoom_view(
     }
 }
 
-/// Pressing U, N, Y, or A toggles UV grid, normals, world-Y, or albedo mode.
+/// Pressing U, N, Y, A, or S toggles UV grid, normals, world-Y, albedo, or shadow mode.
 fn toggle_render_mode(keys: Res<ButtonInput<KeyCode>>, mode: Option<ResMut<RenderMode>>) {
     let Some(mut mode) = mode else {
         return;
     };
-    const BINDINGS: [(KeyCode, RenderMode); 4] = [
+    const BINDINGS: [(KeyCode, RenderMode); 5] = [
         (KeyCode::KeyU, RenderMode::UvGrid),
         (KeyCode::KeyN, RenderMode::Normals),
         (KeyCode::KeyY, RenderMode::WorldY),
         (KeyCode::KeyA, RenderMode::Albedo),
+        (KeyCode::KeyS, RenderMode::Shadow),
     ];
     for (key, target) in BINDINGS {
         if keys.just_pressed(key) {
@@ -328,8 +329,11 @@ mod tests {
         press_and_release(&mut app, KeyCode::KeyA, "a");
         assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Albedo);
 
+        press_and_release(&mut app, KeyCode::KeyS, "s");
+        assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Shadow);
+
         // Pressing the active mode key again returns to Lit.
-        press_and_release(&mut app, KeyCode::KeyA, "a");
+        press_and_release(&mut app, KeyCode::KeyS, "s");
         assert_eq!(*app.world().resource::<RenderMode>(), RenderMode::Lit);
     }
 

@@ -211,3 +211,61 @@ fn renders_the_example_cube_albedo_to_transparent_png() {
 
     std::fs::remove_file(output).unwrap();
 }
+
+/// Exercises `--mode shadow --output` and verifies transparent 8-bit PNG output.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_the_example_cube_shadow_to_transparent_png() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let output = std::env::temp_dir().join(format!(
+        "glbviewer-cube-shadow-{}-{}.png",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args([
+            "--mode",
+            "shadow",
+            "--output",
+            output.to_str().unwrap(),
+            "--size",
+            "320x240",
+        ])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let image = image::open(&output).unwrap().to_rgba8();
+    assert_eq!(image.dimensions(), (320, 240));
+    let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
+    let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
+    assert!(visible_pixels > 100, "render contains no visible cube");
+    assert!(
+        transparent_pixels > 100,
+        "render background is not transparent"
+    );
+    // Visible pixels should be grayscale (R == G == B) and include lit (255) pixels.
+    assert!(
+        image
+            .pixels()
+            .filter(|pixel| pixel.0[3] == 255)
+            .all(|pixel| pixel.0[0] == pixel.0[1] && pixel.0[1] == pixel.0[2]),
+        "shadow pass output is not grayscale"
+    );
+    let lit_pixels = image
+        .pixels()
+        .filter(|pixel| pixel.0[3] == 255 && pixel.0[0] == 255)
+        .count();
+    assert!(lit_pixels > 100, "shadow pass contains no lit pixels");
+
+    std::fs::remove_file(output).unwrap();
+}

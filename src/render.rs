@@ -26,6 +26,7 @@ use crate::{
     lighting,
     model::{ModelAssetsLoaded, ModelBounds},
     normals::NormalsSyncSet,
+    shadow::ShadowSyncSet,
     world_y::WorldYSyncSet,
 };
 
@@ -41,7 +42,8 @@ impl Plugin for CapturePlugin {
                 .after(lighting::fit_shadows)
                 .after(NormalsSyncSet)
                 .after(WorldYSyncSet)
-                .after(AlbedoSyncSet),
+                .after(AlbedoSyncSet)
+                .after(ShadowSyncSet),
         );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {

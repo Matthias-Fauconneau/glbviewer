@@ -97,6 +97,8 @@ pub enum RenderMode {
     WorldY,
     /// Procedural UV test/debug grid texture.
     UvGrid,
+    /// Directional sun shadow-map visibility (1.0 in light, 0.0 in shadow).
+    Shadow,
 }
 
 impl RenderMode {
@@ -494,6 +496,8 @@ mod tests {
             ("world-y", RenderMode::WorldY),
             ("uv-grid", RenderMode::UvGrid),
             ("UV-GRID", RenderMode::UvGrid),
+            ("shadow", RenderMode::Shadow),
+            ("SHADOW", RenderMode::Shadow),
         ];
 
         for (flag, expected) in cases {
