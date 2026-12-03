@@ -21,7 +21,7 @@ use bevy::{
 
 use crate::{
     albedo::AlbedoSyncSet,
-    camera::{self, CaptureTarget},
+    camera::{self, CameraSyncSet, CaptureTarget},
     cli::CliOptions,
     lighting,
     model::{ModelAssetsLoaded, ModelBounds},
@@ -39,6 +39,7 @@ impl Plugin for CapturePlugin {
             Update,
             request_capture
                 .after(camera::frame_model)
+                .after(CameraSyncSet)
                 .after(lighting::fit_shadows)
                 .after(NormalsSyncSet)
                 .after(WorldYSyncSet)

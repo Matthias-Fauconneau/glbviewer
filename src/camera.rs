@@ -27,20 +27,31 @@ impl Plugin for CameraPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(ClearColor(Color::srgb(0.15, 0.15, 0.18)))
             .init_resource::<Zoom>()
+            .init_resource::<RenderMode>()
             .add_systems(Startup, spawn_camera)
             .add_systems(
                 Update,
                 (
                     frame_model.run_if(resource_added::<ModelBounds>),
                     apply_zoom.run_if(resource_changed::<Zoom>),
+                    sync_camera_msaa.in_set(CameraSyncSet),
                 ),
             );
     }
 }
 
+/// System set for camera-mode synchronization (e.g. per-mode MSAA).
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CameraSyncSet;
+
 /// Offscreen image used by the one-shot render path.
 #[derive(Resource)]
 pub struct CaptureTarget(pub Handle<Image>);
+
+/// Stores a camera's original [`Msaa`] while a 1-sample data mode (`Normals` or
+/// `WorldY`) is active so multisampling can be restored when leaving it.
+#[derive(Component)]
+struct OriginalMsaa(Msaa);
 
 /// How much the view is magnified: at 1 the model just fits the window, at 2
 /// it appears twice as large, and so on.
@@ -104,6 +115,11 @@ fn spawn_camera(
         } else {
             Color::srgba(0.15, 0.15, 0.18, 0.0)
         };
+        let msaa = if matches!(options.mode, RenderMode::Normals | RenderMode::WorldY) {
+            Msaa::Off
+        } else {
+            Msaa::default()
+        };
         let target = images.add(Image::new_target_texture(
             options.size.width,
             options.size.height,
@@ -113,6 +129,7 @@ fn spawn_camera(
         commands.insert_resource(CaptureTarget(target.clone()));
         commands.spawn((
             Camera3d::default(),
+            msaa,
             Camera {
                 clear_color: ClearColorConfig::Custom(clear_color),
                 ..default()
@@ -123,6 +140,35 @@ fn spawn_camera(
         ));
     } else {
         commands.spawn((Camera3d::default(), projection, transform));
+    }
+}
+
+/// Disables MSAA (1-sample) for data modes (`Normals` and `WorldY`) so edge
+/// pixels are not blended across surfaces or with the background, and restores
+/// the original [`Msaa`] setting when switching back to other modes.
+fn sync_camera_msaa(
+    mut commands: Commands,
+    mode: Res<RenderMode>,
+    mut active: Query<(Entity, Option<&mut Msaa>), (With<Camera3d>, Without<OriginalMsaa>)>,
+    mut saved: Query<(Entity, &mut Msaa, &OriginalMsaa), With<Camera3d>>,
+) {
+    if matches!(*mode, RenderMode::Normals | RenderMode::WorldY) {
+        for (entity, msaa) in &mut active {
+            if let Some(mut msaa) = msaa {
+                let orig = *msaa;
+                *msaa = Msaa::Off;
+                commands.entity(entity).insert(OriginalMsaa(orig));
+            } else {
+                commands
+                    .entity(entity)
+                    .insert((OriginalMsaa(Msaa::default()), Msaa::Off));
+            }
+        }
+    } else {
+        for (entity, mut msaa, original) in &mut saved {
+            *msaa = original.0;
+            commands.entity(entity).remove::<OriginalMsaa>();
+        }
     }
 }
 
@@ -385,5 +431,54 @@ mod tests {
         assert!((distances[0] - distances[1]).abs() < 1e-6);
         let expected_distance = fit_distance(3.0, FOV, 16.0 / 9.0);
         assert!((distances[0] - expected_distance).abs() < 1e-4);
+    }
+
+    #[test]
+    fn normals_and_world_y_use_single_sample_msaa_and_restore_on_exit() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, CameraPlugin));
+        app.update();
+
+        let mut query = app
+            .world_mut()
+            .query_filtered::<Option<&Msaa>, With<Camera3d>>();
+        assert_ne!(
+            query.single(app.world()).unwrap().copied(),
+            Some(Msaa::Off)
+        );
+
+        // Normals mode switches to 1-sample (Msaa::Off).
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Normals;
+        app.update();
+        let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
+        assert_eq!(*query.single(app.world()).unwrap(), Msaa::Off);
+
+        // Switching directly to WorldY keeps Msaa::Off without overwriting OriginalMsaa.
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::WorldY;
+        app.update();
+        let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
+        assert_eq!(*query.single(app.world()).unwrap(), Msaa::Off);
+
+        // Returning to Lit restores the original Msaa::Sample4.
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Lit;
+        app.update();
+        let mut query = app
+            .world_mut()
+            .query_filtered::<Option<&Msaa>, With<Camera3d>>();
+        assert_ne!(
+            query.single(app.world()).unwrap().copied(),
+            Some(Msaa::Off)
+        );
+
+        // Other modes keep Msaa::Sample4.
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Albedo;
+        app.update();
+        let mut query = app
+            .world_mut()
+            .query_filtered::<Option<&Msaa>, With<Camera3d>>();
+        assert_ne!(
+            query.single(app.world()).unwrap().copied(),
+            Some(Msaa::Off)
+        );
     }
 }
