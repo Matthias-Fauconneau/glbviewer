@@ -215,6 +215,13 @@ fn renders_the_example_cube_albedo_to_transparent_png() {
         transparent_pixels > 100,
         "render background is not transparent"
     );
+    // 1-sample rendering produces binary alpha (no MSAA edge blending).
+    assert!(
+        image
+            .pixels()
+            .all(|pixel| pixel.0[3] == 0 || pixel.0[3] == 255),
+        "albedo render contains anti-aliased edge alpha"
+    );
 
     std::fs::remove_file(output).unwrap();
 }

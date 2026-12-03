@@ -346,6 +346,7 @@ mod tests {
                 mode: crate::cli::RenderMode::default(),
                 ortho: false,
                 scale: None,
+                msaa: None,
             })
             .add_plugins(CapturePlugin);
 

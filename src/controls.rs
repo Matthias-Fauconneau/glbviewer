@@ -442,6 +442,7 @@ mod tests {
             mode: RenderMode::default(),
             ortho: true,
             scale: None,
+            msaa: None,
         })
         .add_plugins((
             MinimalPlugins,

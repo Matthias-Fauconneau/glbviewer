@@ -1,6 +1,6 @@
 //! Command-line argument handling.
 
-use bevy::prelude::{Quat, Resource};
+use bevy::prelude::{Msaa, Quat, Resource};
 use clap::{Parser, ValueEnum};
 use std::{ffi::OsString, fmt, io, path::PathBuf};
 
@@ -120,6 +120,7 @@ pub struct CliOptions {
     pub mode: RenderMode,
     pub ortho: bool,
     pub scale: Option<f32>,
+    pub msaa: Option<Msaa>,
 }
 
 #[derive(Debug)]
@@ -214,6 +215,10 @@ struct CliArgs {
     /// Explicit view scale (accepts math expressions like 1/6); disables auto-fit.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_scale)]
     scale: Option<f32>,
+
+    /// MSAA sample count (1, 2, 4, or 8); defaults to 1 for albedo, normals, and world-y, 4 otherwise.
+    #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa)]
+    msaa: Option<Msaa>,
 }
 
 /// Parses arguments (excluding the program name) and validates the model path.
@@ -232,6 +237,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         mode: parsed.mode,
         ortho: parsed.ortho,
         scale: parsed.scale,
+        msaa: parsed.msaa,
     })
 }
 
@@ -321,6 +327,18 @@ fn parse_scale(value: &str) -> Result<f32, String> {
     (parsed.is_finite() && parsed > 0.0)
         .then_some(parsed)
         .ok_or_else(|| format!("scale must be positive and finite: '{value}'"))
+}
+
+fn parse_msaa(value: &str) -> Result<Msaa, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "off" => Ok(Msaa::Off),
+        "2" => Ok(Msaa::Sample2),
+        "4" => Ok(Msaa::Sample4),
+        "8" => Ok(Msaa::Sample8),
+        _ => Err(format!(
+            "invalid msaa '{value}', expected 1, 2, 4, or 8"
+        )),
+    }
 }
 
 fn resolve_model(path: PathBuf) -> Result<ModelPath, CliError> {
@@ -909,5 +927,54 @@ mod tests {
         let model = resolve_model(root.join("Cargo.toml")).unwrap();
         assert_eq!(model.dir, root.to_str().unwrap());
         assert_eq!(model.file, "Cargo.toml");
+    }
+
+    #[test]
+    fn parses_msaa_and_rejects_invalid_or_duplicate() {
+        let model = valid_model().into_os_string();
+
+        let defaults = parse([model.clone()]).unwrap();
+        assert_eq!(defaults.msaa, None);
+
+        for (flag, expected) in [
+            ("1", Msaa::Off),
+            ("off", Msaa::Off),
+            ("OFF", Msaa::Off),
+            ("2", Msaa::Sample2),
+            ("4", Msaa::Sample4),
+            ("8", Msaa::Sample8),
+        ] {
+            let parsed = parse([
+                OsString::from("--msaa"),
+                OsString::from(flag),
+                model.clone(),
+            ])
+            .unwrap();
+            assert_eq!(parsed.msaa, Some(expected));
+        }
+
+        for bad in ["0", "3", "16", "auto", ""] {
+            assert!(
+                parse([
+                    OsString::from("--msaa"),
+                    OsString::from(bad),
+                    model.clone(),
+                ])
+                .unwrap_err()
+                .is_usage()
+            );
+        }
+
+        assert!(
+            parse([
+                OsString::from("--msaa"),
+                OsString::from("1"),
+                OsString::from("--msaa"),
+                OsString::from("4"),
+                model,
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
     }
 }

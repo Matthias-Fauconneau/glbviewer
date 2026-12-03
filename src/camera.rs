@@ -100,7 +100,7 @@ fn spawn_camera(
     let transform =
         Transform::from_translation(rotation * Vec3::new(0.0, 0.0, 5.0)).with_rotation(rotation);
 
-    if let Some(options) = options.filter(|options| options.output.is_some()) {
+    if let Some(options) = options.as_ref().filter(|options| options.output.is_some()) {
         let Some(images) = images.as_mut() else {
             error!("offscreen rendering requires Bevy's image assets");
             return;
@@ -115,11 +115,13 @@ fn spawn_camera(
         } else {
             Color::srgba(0.15, 0.15, 0.18, 0.0)
         };
-        let msaa = if matches!(options.mode, RenderMode::Normals | RenderMode::WorldY) {
-            Msaa::Off
-        } else {
-            Msaa::default()
-        };
+        let msaa = options.msaa.unwrap_or_else(|| {
+            if uses_single_sample_default(options.mode) {
+                Msaa::Off
+            } else {
+                Msaa::default()
+            }
+        });
         let target = images.add(Image::new_target_texture(
             options.size.width,
             options.size.height,
@@ -139,20 +141,48 @@ fn spawn_camera(
             transform,
         ));
     } else {
-        commands.spawn((Camera3d::default(), projection, transform));
+        let msaa = options
+            .as_ref()
+            .and_then(|options| options.msaa)
+            .unwrap_or_default();
+        commands.spawn((Camera3d::default(), msaa, projection, transform));
     }
 }
 
-/// Disables MSAA (1-sample) for data modes (`Normals` and `WorldY`) so edge
-/// pixels are not blended across surfaces or with the background, and restores
-/// the original [`Msaa`] setting when switching back to other modes.
+fn uses_single_sample_default(mode: RenderMode) -> bool {
+    matches!(
+        mode,
+        RenderMode::Albedo | RenderMode::Normals | RenderMode::WorldY
+    )
+}
+
+/// Applies the configured `--msaa` sample count if set, or disables MSAA
+/// (1-sample) for data modes (`Albedo`, `Normals`, `WorldY`) so edge pixels are
+/// not blended across surfaces or with the background, restoring the original
+/// [`Msaa`] setting when switching back to other modes.
 fn sync_camera_msaa(
     mut commands: Commands,
     mode: Res<RenderMode>,
+    options: Option<Res<CliOptions>>,
     mut active: Query<(Entity, Option<&mut Msaa>), (With<Camera3d>, Without<OriginalMsaa>)>,
     mut saved: Query<(Entity, &mut Msaa, &OriginalMsaa), With<Camera3d>>,
 ) {
-    if matches!(*mode, RenderMode::Normals | RenderMode::WorldY) {
+    if let Some(configured) = options.as_deref().and_then(|o| o.msaa) {
+        for (entity, msaa) in &mut active {
+            if let Some(mut msaa) = msaa {
+                *msaa = configured;
+            } else {
+                commands.entity(entity).insert(configured);
+            }
+        }
+        for (entity, mut msaa, _) in &mut saved {
+            *msaa = configured;
+            commands.entity(entity).remove::<OriginalMsaa>();
+        }
+        return;
+    }
+
+    if uses_single_sample_default(*mode) {
         for (entity, msaa) in &mut active {
             if let Some(mut msaa) = msaa {
                 let orig = *msaa;
@@ -325,6 +355,7 @@ mod tests {
             mode: RenderMode::default(),
             ortho: true,
             scale: None,
+            msaa: None,
         })
         .add_plugins((MinimalPlugins, CameraPlugin));
 
@@ -380,6 +411,7 @@ mod tests {
             mode: RenderMode::default(),
             ortho,
             scale: Some(scale),
+            msaa: None,
         };
 
         // Orthographic: scaling mode uses 1 / scale regardless of model radius.
@@ -459,6 +491,12 @@ mod tests {
         let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
         assert_eq!(*query.single(app.world()).unwrap(), Msaa::Off);
 
+        // Switching directly to Albedo keeps Msaa::Off without overwriting OriginalMsaa.
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Albedo;
+        app.update();
+        let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
+        assert_eq!(*query.single(app.world()).unwrap(), Msaa::Off);
+
         // Returning to Lit restores the original Msaa::Sample4.
         *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Lit;
         app.update();
@@ -471,7 +509,7 @@ mod tests {
         );
 
         // Other modes keep Msaa::Sample4.
-        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Albedo;
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::UvGrid;
         app.update();
         let mut query = app
             .world_mut()
@@ -480,5 +518,38 @@ mod tests {
             query.single(app.world()).unwrap().copied(),
             Some(Msaa::Off)
         );
+    }
+
+    #[test]
+    fn explicit_msaa_option_overrides_mode_defaults() {
+        use crate::cli::{ModelPath, ViewAngle, ViewControl};
+
+        let mut app = App::new();
+        app.insert_resource(CliOptions {
+            model: ModelPath {
+                dir: ".".into(),
+                file: "model.glb".into(),
+            },
+            output: None,
+            size: RenderSize::default(),
+            view: ViewAngle::default(),
+            light: None,
+            view_control: ViewControl::default(),
+            mode: RenderMode::Normals,
+            ortho: false,
+            scale: None,
+            msaa: Some(Msaa::Sample8),
+        })
+        .add_plugins((MinimalPlugins, CameraPlugin));
+        app.update();
+
+        let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
+        assert_eq!(*query.single(app.world()).unwrap(), Msaa::Sample8);
+
+        // Switching modes preserves the explicit --msaa setting.
+        *app.world_mut().resource_mut::<RenderMode>() = RenderMode::Albedo;
+        app.update();
+        let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
+        assert_eq!(*query.single(app.world()).unwrap(), Msaa::Sample8);
     }
 }
