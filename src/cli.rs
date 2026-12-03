@@ -174,8 +174,9 @@ impl std::error::Error for CliError {}
     version,
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
     after_long_help = "Saved renders have a transparent background and never overwrite existing files.\n\
-        With --output, --mode normals saves a 16-bit PNG and --mode world-y saves a\n\
-        single-channel 16-bit grayscale PNG."
+        With --output, --mode normals saves a 16-bit PNG, --mode world-y saves a\n\
+        single-channel 16-bit grayscale PNG, and --mode shadow outputs directional\n\
+        sun shadow-map visibility without diffuse shading."
 )]
 struct CliArgs {
     /// Path to the .glb or .gltf model file.
