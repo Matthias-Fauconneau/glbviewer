@@ -118,6 +118,11 @@ impl RenderMode {
             Self::Shadow => "shadow",
         }
     }
+
+    /// Returns whether this mode's output depends on directional `--light`.
+    pub fn uses_light(self) -> bool {
+        matches!(self, Self::Lit | Self::Shadow)
+    }
 }
 
 /// A single `(view, light, mode)` offscreen render pass and its resolved output path.
@@ -143,6 +148,34 @@ struct LightSpec {
     angle: Option<LightAngle>,
 }
 
+/// Mipmap downsampling filter for `.ktx2` output.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Ktx2MipmapFilter {
+    Nearest,
+    #[default]
+    Triangle,
+    CatmullRom,
+    Gaussian,
+    Lanczos3,
+}
+
+/// Texture compression options for `.ktx2` output via `ctt`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Ktx2Options {
+    /// Target format (e.g. `intel_bc7`, `bc5`, `bc4`); `None` uses per-mode defaults.
+    pub format: Option<String>,
+    /// Enable Zstandard supercompression for KTX2 output.
+    pub zstd: bool,
+    /// Generate mipmaps for KTX2 output.
+    pub mipmap: bool,
+    /// If non-empty, generate mipmaps only for these render modes.
+    pub mipmap_modes: Vec<RenderMode>,
+    /// Number of mip levels (including base); implies `--mipmap`.
+    pub mipmap_count: Option<usize>,
+    /// Downsampling filter for mipmap generation.
+    pub mipmap_filter: Ktx2MipmapFilter,
+}
+
 /// Parsed command-line options, independent of the argument parsing library.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct CliOptions {
@@ -157,6 +190,7 @@ pub struct CliOptions {
     pub ortho: bool,
     pub scale: Option<f32>,
     pub msaa: Option<Msaa>,
+    pub ktx2: Ktx2Options,
     pub passes: Vec<RenderPass>,
 }
 
@@ -225,8 +259,8 @@ struct CliArgs {
     #[arg(value_name = "MODEL")]
     model: PathBuf,
 
-    /// Save a single render to a .png file without opening a window.
-    #[arg(long, value_name = "FILE.PNG", value_parser = parse_output_path)]
+    /// Save a single render to a .png or .ktx2 file without opening a window.
+    #[arg(long, value_name = "FILE.PNG|FILE.KTX2", value_parser = parse_output_path)]
     output: Option<PathBuf>,
 
     /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; supports math expressions [default: 1920x1080].
@@ -271,6 +305,30 @@ struct CliArgs {
     /// MSAA sample count (1, 2, 4, or 8); defaults to 1 for albedo, normals, and world-y, 4 otherwise.
     #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa)]
     msaa: Option<Msaa>,
+
+    /// Target compressed format for .ktx2 output (e.g. intel_bc7, bc5, bc4); defaults per --mode.
+    #[arg(long, value_name = "FORMAT", requires = "output", value_parser = parse_ktx2_format)]
+    ktx2_format: Option<String>,
+
+    /// Enable Zstandard supercompression for .ktx2 output.
+    #[arg(long, requires = "output")]
+    zstd: bool,
+
+    /// Generate mipmaps for .ktx2 output.
+    #[arg(long, requires = "output")]
+    mipmap: bool,
+
+    /// Restrict .ktx2 mipmap generation to specific --mode values (repeatable); implies --mipmap.
+    #[arg(long = "mipmap-mode", value_enum, ignore_case = true, requires = "output")]
+    mipmap_mode: Vec<RenderMode>,
+
+    /// Number of mip levels (including base) for .ktx2 output; implies --mipmap.
+    #[arg(long, value_name = "COUNT", requires = "output", value_parser = parse_mipmap_count)]
+    mipmap_count: Option<usize>,
+
+    /// Downsampling filter for .ktx2 mipmaps.
+    #[arg(long, value_enum, ignore_case = true, requires = "output", default_value_t = Ktx2MipmapFilter::Triangle)]
+    mipmap_filter: Ktx2MipmapFilter,
 }
 
 /// Parses arguments (excluding the program name) and validates the model path.
@@ -332,6 +390,14 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         ortho: parsed.ortho,
         scale: parsed.scale,
         msaa: parsed.msaa,
+        ktx2: Ktx2Options {
+            format: parsed.ktx2_format,
+            zstd: parsed.zstd,
+            mipmap: parsed.mipmap || parsed.mipmap_count.is_some() || !parsed.mipmap_mode.is_empty(),
+            mipmap_modes: parsed.mipmap_mode,
+            mipmap_count: parsed.mipmap_count,
+            mipmap_filter: parsed.mipmap_filter,
+        },
         passes,
     })
 }
@@ -342,15 +408,24 @@ fn resolve_passes(
     lights: &[LightSpec],
     modes: &[RenderMode],
 ) -> Result<Vec<RenderPass>, CliError> {
-    let total = views.len() * lights.len() * modes.len();
+    let total: usize = views.len()
+        * modes
+            .iter()
+            .map(|m| if m.uses_light() { lights.len() } else { 1 })
+            .sum::<usize>();
     let multi_pass = total > 1;
-    let include_light_in_suffix = lights.len() > 1;
     let mut passes = Vec::with_capacity(total);
     let mut seen_paths = HashSet::new();
 
     for view in views {
-        for light in lights {
-            for &mode in modes {
+        for &mode in modes {
+            let mode_lights = if mode.uses_light() {
+                lights
+            } else {
+                &lights[..1]
+            };
+            let include_light_in_suffix = mode.uses_light() && lights.len() > 1;
+            for light in mode_lights {
                 let output = resolve_output_path(
                     template,
                     &view.name,
@@ -423,15 +498,29 @@ fn resolve_output_path(
 
 fn parse_output_path(value: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
-    if path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("png"))
-    {
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("ktx2")
+    }) {
         Ok(path)
     } else {
-        Err(format!("output path must end with .png: {value}"))
+        Err(format!("output path must end with .png or .ktx2: {value}"))
     }
+}
+
+fn parse_ktx2_format(value: &str) -> Result<String, String> {
+    ctt::parse_format(value)
+        .map(|_| value.to_string())
+        .map_err(|err| format!("invalid --ktx2-format '{value}': {err}"))
+}
+
+fn parse_mipmap_count(value: &str) -> Result<usize, String> {
+    let count: usize = value
+        .parse()
+        .map_err(|_| format!("invalid --mipmap-count '{value}'"))?;
+    if count == 0 {
+        return Err("--mipmap-count must be at least 1".to_string());
+    }
+    Ok(count)
 }
 
 fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {

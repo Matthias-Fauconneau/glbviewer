@@ -2,7 +2,7 @@
 name = "glbviewer"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 description = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models"
 license-file = "LICENSE"
 
@@ -12,6 +12,7 @@ base64 = "0.23"
 # needed for the many glTF files with JPEG textures.
 bevy = { version = "0.20", default-features = false, features = ["3d", "file_watcher", "jpeg", "webp", "basis-universal"] }
 clap = { version = "4", features = ["derive"] }
+ctt = { version = "0.6.1", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 meval = "0.2.0"
 percent-encoding = "2"

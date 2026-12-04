@@ -444,6 +444,7 @@ mod tests {
             ortho: true,
             scale: None,
             msaa: None,
+            ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         })
         .add_plugins((

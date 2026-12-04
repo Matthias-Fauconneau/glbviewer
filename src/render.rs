@@ -1,12 +1,15 @@
-//! One-shot offscreen rendering and PNG output.
+//! One-shot offscreen rendering and PNG/KTX2 output.
 
 use std::{
     fs::{self, OpenOptions},
-    path::Path,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc,
     },
+    thread,
 };
 
 use bevy::{
@@ -23,7 +26,7 @@ use bevy::{
 use crate::{
     albedo::AlbedoSyncSet,
     camera::{self, CameraSyncSet, CaptureTargets},
-    cli::{CliOptions, RenderMode},
+    cli::{CliOptions, Ktx2MipmapFilter, Ktx2Options, RenderMode},
     lighting,
     model::{ModelAssetsLoaded, ModelBounds, ModelPoints},
     normals::NormalsSyncSet,
@@ -39,6 +42,7 @@ impl Plugin for CapturePlugin {
         app.init_resource::<RenderMode>()
             .init_resource::<PassGeneration>()
             .init_resource::<CaptureState>()
+            .init_resource::<SavePool>()
             .insert_resource(readiness.clone())
             .add_systems(
                 Update,
@@ -58,6 +62,7 @@ impl Plugin for CapturePlugin {
                         .after(WorldYSyncSet)
                         .after(AlbedoSyncSet)
                         .after(ShadowSyncSet),
+                    finish_capture_saves.after(request_capture),
                 ),
             );
 
@@ -95,6 +100,91 @@ enum CapturePhase {
         generation: u64,
     },
     WaitingForScreenshot,
+    WaitingForSaves,
+}
+
+struct SaveJob {
+    image: Image,
+    output: PathBuf,
+    mode: RenderMode,
+    ktx2: Ktx2Options,
+    meta: Option<RenderMetadata>,
+}
+
+#[derive(Resource)]
+struct SavePool {
+    tx: Option<mpsc::Sender<SaveJob>>,
+    in_flight: Arc<AtomicUsize>,
+    errors: Arc<Mutex<Vec<String>>>,
+    workers: Vec<thread::JoinHandle<()>>,
+}
+
+impl Default for SavePool {
+    fn default() -> Self {
+        let (tx, rx) = mpsc::channel::<SaveJob>();
+        let rx = Arc::new(Mutex::new(rx));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let count = thread::available_parallelism()
+            .map_or(4, |n| n.get().clamp(1, 8));
+        let mut workers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let rx = Arc::clone(&rx);
+            let in_flight = Arc::clone(&in_flight);
+            let errors = Arc::clone(&errors);
+            workers.push(thread::spawn(move || {
+                loop {
+                    let job = {
+                        let Ok(guard) = rx.lock() else {
+                            break;
+                        };
+                        guard.recv()
+                    };
+                    let Ok(job) = job else {
+                        break;
+                    };
+                    let save_res = save_pass_output(&job);
+                    if let Err(err) = save_res {
+                        if let Ok(mut errs) = errors.lock() {
+                            errs.push(format!(
+                                "error: cannot save render to {}: {err}",
+                                job.output.display()
+                            ));
+                        }
+                    } else {
+                        info!("Saved render to {}", job.output.display());
+                    }
+                    in_flight.fetch_sub(1, Ordering::Release);
+                }
+            }));
+        }
+        Self {
+            tx: Some(tx),
+            in_flight,
+            errors,
+            workers,
+        }
+    }
+}
+
+impl Drop for SavePool {
+    fn drop(&mut self) {
+        self.tx.take();
+        for handle in self.workers.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl SavePool {
+    fn submit(&self, job: SaveJob) {
+        self.in_flight.fetch_add(1, Ordering::Release);
+        if let Some(tx) = &self.tx
+            && tx.send(job).is_err()
+        {
+            self.in_flight.fetch_sub(1, Ordering::Release);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -236,40 +326,68 @@ fn request_capture(
     let total_passes = options.passes.len();
     let pass_index = state.index;
     let current_meta = state.current_meta;
-    let grayscale_16 = pass.mode == RenderMode::WorldY;
+    let ktx2 = options.ktx2.clone();
     commands
         .spawn(Screenshot::image(target))
         .observe(
             move |event: On<ScreenshotCaptured>,
                   mut state: ResMut<CaptureState>,
-                  mut exit: MessageWriter<AppExit>| {
-                let png_res = save_png(&event.image, &pass.output, grayscale_16);
-                let meta_res = match (png_res, current_meta) {
-                    (Ok(()), Some(meta)) => {
-                        save_metadata(&meta, &pass.output.with_extension("json"))
-                    }
-                    (res, _) => res,
-                };
-                match meta_res {
-                    Ok(()) => {
-                        info!("Saved render to {}", pass.output.display());
-                        if pass_index + 1 < total_passes {
-                            state.index = pass_index + 1;
-                            state.phase = CapturePhase::NeedsPrepare;
-                        } else {
-                            exit.write(AppExit::Success);
-                        }
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "error: cannot save render to {}: {err}",
-                            pass.output.display()
-                        );
-                        exit.write(AppExit::error());
-                    }
+                  pool: Res<SavePool>| {
+                pool.submit(SaveJob {
+                    image: event.image.clone(),
+                    output: pass.output.clone(),
+                    mode: pass.mode,
+                    ktx2: ktx2.clone(),
+                    meta: current_meta,
+                });
+                if pass_index + 1 < total_passes {
+                    state.index = pass_index + 1;
+                    state.phase = CapturePhase::NeedsPrepare;
+                } else {
+                    state.phase = CapturePhase::WaitingForSaves;
                 }
             },
         );
+}
+
+fn finish_capture_saves(
+    state: Res<CaptureState>,
+    pool: Res<SavePool>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    if state.phase != CapturePhase::WaitingForSaves {
+        return;
+    }
+    if pool.in_flight.load(Ordering::Acquire) > 0 {
+        return;
+    }
+    if let Ok(mut errs) = pool.errors.lock()
+        && !errs.is_empty()
+    {
+        for err in errs.drain(..) {
+            eprintln!("{err}");
+        }
+        exit.write(AppExit::error());
+        return;
+    }
+    exit.write(AppExit::Success);
+}
+
+fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
+    let is_ktx2 = job
+        .output
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
+    if is_ktx2 {
+        save_ktx2(&job.image, &job.output, job.mode, &job.ktx2)?;
+    } else {
+        save_png(&job.image, &job.output, job.mode == RenderMode::WorldY)?;
+    }
+    if let Some(meta) = job.meta {
+        save_metadata(&meta, &job.output.with_extension("json"))?;
+    }
+    Ok(())
 }
 
 fn save_metadata(
@@ -287,6 +405,140 @@ fn save_metadata(
     });
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     serde_json::to_writer_pretty(&mut file, &json)?;
+    Ok(())
+}
+
+fn save_ktx2(
+    image: &Image,
+    path: &Path,
+    mode: RenderMode,
+    ktx2_opts: &Ktx2Options,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let width = image.width();
+    let height = image.height();
+    let (owned_bytes, format, color_space, alpha, stride) =
+        if image.texture_descriptor.format == TextureFormat::Rgba16Float {
+            let data = rgba16float_data(image)?;
+            if mode == RenderMode::WorldY {
+                let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 2);
+                for pixel in data.chunks_exact(8) {
+                    let alpha_u16 = f16_bytes_to_u16(&pixel[6..8]);
+                    let luma = if alpha_u16 == 0 {
+                        0
+                    } else {
+                        f16_bytes_to_u16(&pixel[0..2])
+                    };
+                    bytes.extend_from_slice(&luma.to_le_bytes());
+                }
+                (
+                    bytes,
+                    ctt::Format::R16_UNORM,
+                    ctt::ColorSpace::Linear,
+                    ctt::AlphaMode::Opaque,
+                    (width as u32) * 2,
+                )
+            } else {
+                let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 8);
+                for chunk in data.chunks_exact(2) {
+                    bytes.extend_from_slice(&f16_bytes_to_u16(chunk).to_le_bytes());
+                }
+                (
+                    bytes,
+                    ctt::Format::R16G16B16A16_UNORM,
+                    ctt::ColorSpace::Linear,
+                    ctt::AlphaMode::Straight,
+                    (width as u32) * 8,
+                )
+            }
+        } else {
+            let data = image
+                .data
+                .as_deref()
+                .ok_or("captured image has no pixel data")?;
+            let is_srgb = !matches!(
+                mode,
+                RenderMode::Normals | RenderMode::WorldY | RenderMode::Shadow
+            );
+            (
+                data.to_vec(),
+                if is_srgb {
+                    ctt::Format::R8G8B8A8_SRGB
+                } else {
+                    ctt::Format::R8G8B8A8_UNORM
+                },
+                if is_srgb {
+                    ctt::ColorSpace::Srgb
+                } else {
+                    ctt::ColorSpace::Linear
+                },
+                ctt::AlphaMode::Straight,
+                (width as u32) * 4,
+            )
+        };
+
+    let format_str = ktx2_opts.format.as_deref().unwrap_or(match mode {
+        RenderMode::Albedo | RenderMode::Lit | RenderMode::UvGrid => "intel_bc7",
+        RenderMode::Normals => "bc5",
+        RenderMode::WorldY | RenderMode::Shadow => "bc4",
+    });
+    let target_format = ctt::parse_format(format_str)?;
+    let container = if ktx2_opts.zstd {
+        ctt::Container::ktx2_zstd(0)
+    } else {
+        ctt::Container::ktx2()
+    };
+    let mipmap_filter = match ktx2_opts.mipmap_filter {
+        Ktx2MipmapFilter::Nearest => ctt::MipmapFilter::Nearest,
+        Ktx2MipmapFilter::Triangle => ctt::MipmapFilter::Triangle,
+        Ktx2MipmapFilter::CatmullRom => ctt::MipmapFilter::CatmullRom,
+        Ktx2MipmapFilter::Gaussian => ctt::MipmapFilter::Gaussian,
+        Ktx2MipmapFilter::Lanczos3 => ctt::MipmapFilter::Lanczos3,
+    };
+
+    let surface = ctt::SurfaceRef {
+        data: &owned_bytes,
+        width,
+        height,
+        depth: 1,
+        stride,
+        slice_stride: 0,
+    };
+    let ctt_image = ctt::ImageRef {
+        surfaces: vec![vec![surface]],
+        kind: ctt::TextureKind::Texture2D,
+        desc: ctt::FormatDesc {
+            format,
+            color_space,
+            alpha,
+        },
+    };
+    let generate_mips = ktx2_opts.mipmap
+        && (ktx2_opts.mipmap_modes.is_empty() || ktx2_opts.mipmap_modes.contains(&mode));
+    let output = ctt::convert(
+        ctt_image,
+        ctt::ConvertSettings {
+            format: Some(target_format),
+            container,
+            allow_discarding_alpha: true,
+            mipmap: generate_mips,
+            mipmap_count: generate_mips.then_some(ktx2_opts.mipmap_count).flatten(),
+            mipmap_filter,
+            ..Default::default()
+        },
+    )?;
+    let ctt::PipelineOutput::Encoded(bytes) = output else {
+        return Err("ctt did not produce encoded KTX2 bytes".into());
+    };
+
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(err) = file.write_all(&bytes) {
+        drop(file);
+        let _ = fs::remove_file(path);
+        return Err(Box::new(err));
+    }
     Ok(())
 }
 
@@ -516,6 +768,7 @@ mod tests {
                 ortho: false,
                 scale: None,
                 msaa: None,
+                ktx2: Ktx2Options::default(),
                 passes: vec![RenderPass {
                     view: ViewAngle::default(),
                     light: None,
