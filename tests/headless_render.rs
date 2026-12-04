@@ -107,8 +107,8 @@ fn renders_the_example_cube_normals_to_16bit_png() {
     let center = image.get_pixel(160, 120).0;
     assert_eq!(center[3], 65535);
     let nx = (f32::from(center[0]) / 65535.0) * 2.0 - 1.0;
-    let ny = (f32::from(center[1]) / 65535.0) * 2.0 - 1.0;
-    let nz = (f32::from(center[2]) / 65535.0) * 2.0 - 1.0;
+    let nz = (f32::from(center[1]) / 65535.0) * 2.0 - 1.0;
+    let ny = (f32::from(center[2]) / 65535.0) * 2.0 - 1.0;
     let len = (nx * nx + ny * ny + nz * nz).sqrt();
     assert!((len - 1.0).abs() < 0.01, "normal is not unit length: {len}");
     assert!(nx > 0.4 && nz > 0.5, "unexpected center normal: ({nx}, {ny}, {nz})");

@@ -91,7 +91,7 @@ pub enum RenderMode {
     Lit,
     /// Unlit flat albedo (base color).
     Albedo,
-    /// World-space surface normals mapped from `[-1, 1]` to `[0, 1]`.
+    /// World-space surface normals `(n.x, n.z, n.y)` mapped from `[-1, 1]` to `[0, 1]`.
     Normals,
     /// Raw world-space Y height clamped to `[0, 1]`.
     WorldY,

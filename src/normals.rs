@@ -30,7 +30,7 @@ fn fragment(
     if (!is_front) {
         n = -n;
     }
-    return vec4<f32>(n * 0.5 + 0.5, 1.0);
+    return vec4<f32>(n.xzy * 0.5 + 0.5, 1.0);
 }
 "#;
 
@@ -87,8 +87,8 @@ impl From<&NormalsMaterial> for NormalsMaterialKey {
     }
 }
 
-/// Unlit material that outputs world-space surface normals mapped from
-/// `[-1, 1]` to `[0, 1]` in linear space.
+/// Unlit material that outputs world-space surface normals `(n.x, n.z, n.y)`
+/// mapped from `[-1, 1]` to `[0, 1]` in linear space.
 #[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
 #[bind_group_data(NormalsMaterialKey)]
 pub struct NormalsMaterial {
