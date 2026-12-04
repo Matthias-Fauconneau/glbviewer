@@ -339,3 +339,53 @@ fn renders_multiple_view_and_mode_passes() {
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Exercises multiple `--light` passes in a single invocation.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_multiple_light_passes() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "glbviewer-multilight-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let template = dir.join("{light}-{mode}.png");
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args([
+            "--light",
+            "0,0",
+            "--light",
+            "180,0",
+            "--mode",
+            "lit",
+            "--output",
+            template.to_str().unwrap(),
+            "--size",
+            "160x120",
+        ])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let front_lit = image::open(dir.join("0,0-lit.png")).unwrap().to_rgba8();
+    let back_lit = image::open(dir.join("180,0-lit.png")).unwrap().to_rgba8();
+    // Front light illuminates the front face brightly; back light puts it in shadow.
+    let front_center = front_lit.get_pixel(80, 60).0;
+    let back_center = back_lit.get_pixel(80, 60).0;
+    assert!(
+        front_center[0] > back_center[0],
+        "expected front-lit pixel ({front_center:?}) brighter than back-lit ({back_center:?})"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

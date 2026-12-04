@@ -120,10 +120,11 @@ impl RenderMode {
     }
 }
 
-/// A single `(view, mode)` offscreen render pass and its resolved output path.
+/// A single `(view, light, mode)` offscreen render pass and its resolved output path.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderPass {
     pub view: ViewAngle,
+    pub light: Option<LightAngle>,
     pub mode: RenderMode,
     pub output: PathBuf,
 }
@@ -133,6 +134,13 @@ pub struct RenderPass {
 struct ViewSpec {
     name: String,
     angle: ViewAngle,
+}
+
+/// Resolved `--light` value with both its optional angle and canonical label.
+#[derive(Debug, Clone, PartialEq)]
+struct LightSpec {
+    name: String,
+    angle: Option<LightAngle>,
 }
 
 /// Parsed command-line options, independent of the argument parsing library.
@@ -203,13 +211,13 @@ impl std::error::Error for CliError {}
     version,
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
     after_long_help = "Saved renders have a transparent background and never overwrite existing files.\n\
-        With --output, --view and --mode may be repeated to render the Cartesian\n\
-        product of all (view, mode) passes. Placeholders {view} and {mode} in\n\
+        With --output, --view, --light, and --mode may be repeated to render the Cartesian\n\
+        product of all (view, light, mode) passes. Placeholders {view}, {light}, and {mode} in\n\
         --output are expanded per pass; if omitted with multiple passes,\n\
-        -{view}-{mode} is appended before .png. With --output, --mode normals saves\n\
-        a 16-bit PNG, --mode world-y saves a single-channel 16-bit grayscale PNG,\n\
-        and --mode shadow outputs directional sun shadow-map visibility without\n\
-        diffuse shading."
+        -{view}-{mode} (or -{view}-{light}-{mode} when --light is repeated) is appended\n\
+        before .png. With --output, --mode normals saves a 16-bit PNG, --mode world-y\n\
+        saves a single-channel 16-bit grayscale PNG, and --mode shadow outputs\n\
+        directional sun shadow-map visibility without diffuse shading."
 )]
 struct CliArgs {
     /// Path to the .glb or .gltf model file.
@@ -228,9 +236,9 @@ struct CliArgs {
     #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_spec)]
     view: Vec<ViewSpec>,
 
-    /// Directional sun angle as <YAW,PITCH> in degrees in scene space.
-    #[arg(long, value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
-    light: Option<LightAngle>,
+    /// Directional sun angle (repeatable with --output) as <YAW,PITCH> in degrees in scene space.
+    #[arg(long = "light", value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
+    light: Vec<LightAngle>,
 
     /// How mouse-dragging rotates the model.
     #[arg(long, value_enum, ignore_case = true, default_value_t = ViewControl::Turntable)]
@@ -266,21 +274,36 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     } else {
         parsed.view
     };
+    let lights = if parsed.light.is_empty() {
+        vec![LightSpec {
+            name: "default".to_string(),
+            angle: None,
+        }]
+    } else {
+        parsed
+            .light
+            .into_iter()
+            .map(|angle| LightSpec {
+                name: format!("{},{}", angle.yaw_deg, angle.pitch_deg),
+                angle: Some(angle),
+            })
+            .collect()
+    };
     let modes = if parsed.mode.is_empty() {
         vec![RenderMode::Lit]
     } else {
         parsed.mode
     };
 
-    if parsed.output.is_none() && (views.len() > 1 || modes.len() > 1) {
+    if parsed.output.is_none() && (views.len() > 1 || lights.len() > 1 || modes.len() > 1) {
         return Err(CliError::Clap(CliArgs::command().error(
             ErrorKind::ArgumentConflict,
-            "multiple --view or --mode values require --output",
+            "multiple --view, --light, or --mode values require --output",
         )));
     }
 
     let passes = match parsed.output.as_deref() {
-        Some(template) => resolve_passes(template, &views, &modes)?,
+        Some(template) => resolve_passes(template, &views, &lights, &modes)?,
         None => Vec::new(),
     };
 
@@ -290,7 +313,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         output: parsed.output,
         size: parsed.size.unwrap_or_default(),
         view: views[0].angle,
-        light: parsed.light,
+        light: lights[0].angle,
         view_control: parsed.view_control,
         mode: modes[0],
         ortho: parsed.ortho,
@@ -303,40 +326,61 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
 fn resolve_passes(
     template: &Path,
     views: &[ViewSpec],
+    lights: &[LightSpec],
     modes: &[RenderMode],
 ) -> Result<Vec<RenderPass>, CliError> {
-    let multi_pass = views.len() * modes.len() > 1;
-    let mut passes = Vec::with_capacity(views.len() * modes.len());
+    let total = views.len() * lights.len() * modes.len();
+    let multi_pass = total > 1;
+    let include_light_in_suffix = lights.len() > 1;
+    let mut passes = Vec::with_capacity(total);
     let mut seen_paths = HashSet::new();
 
     for view in views {
-        for &mode in modes {
-            let output = resolve_output_path(template, &view.name, mode.as_str(), multi_pass);
-            if !seen_paths.insert(output.clone()) {
-                return Err(CliError::Clap(CliArgs::command().error(
-                    ErrorKind::ValueValidation,
-                    format!(
-                        "multiple passes resolve to the same output path: {}; include both {{view}} and {{mode}} in --output",
-                        output.display()
-                    ),
-                )));
+        for light in lights {
+            for &mode in modes {
+                let output = resolve_output_path(
+                    template,
+                    &view.name,
+                    &light.name,
+                    mode.as_str(),
+                    multi_pass,
+                    include_light_in_suffix,
+                );
+                if !seen_paths.insert(output.clone()) {
+                    return Err(CliError::Clap(CliArgs::command().error(
+                        ErrorKind::ValueValidation,
+                        format!(
+                            "multiple passes resolve to the same output path: {}; include {{view}}, {{light}}, and {{mode}} in --output",
+                            output.display()
+                        ),
+                    )));
+                }
+                passes.push(RenderPass {
+                    view: view.angle,
+                    light: light.angle,
+                    mode,
+                    output,
+                });
             }
-            passes.push(RenderPass {
-                view: view.angle,
-                mode,
-                output,
-            });
         }
     }
 
     Ok(passes)
 }
 
-fn resolve_output_path(template: &Path, view_name: &str, mode_name: &str, multi_pass: bool) -> PathBuf {
+fn resolve_output_path(
+    template: &Path,
+    view_name: &str,
+    light_name: &str,
+    mode_name: &str,
+    multi_pass: bool,
+    include_light_in_suffix: bool,
+) -> PathBuf {
     let raw = template.to_string_lossy();
-    if raw.contains("{view}") || raw.contains("{mode}") {
+    if raw.contains("{view}") || raw.contains("{light}") || raw.contains("{mode}") {
         return PathBuf::from(
             raw.replace("{view}", view_name)
+                .replace("{light}", light_name)
                 .replace("{mode}", mode_name),
         );
     }
@@ -353,7 +397,11 @@ fn resolve_output_path(template: &Path, view_name: &str, mode_name: &str, multi_
         .file_stem()
         .and_then(|stem| stem.to_str())
         .unwrap_or("render");
-    let file_name = format!("{stem}-{view_name}-{mode_name}.{ext}");
+    let file_name = if include_light_in_suffix {
+        format!("{stem}-{view_name}-{light_name}-{mode_name}.{ext}")
+    } else {
+        format!("{stem}-{view_name}-{mode_name}.{ext}")
+    };
     match template.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
         _ => PathBuf::from(file_name),
@@ -1195,10 +1243,59 @@ mod tests {
                 OsString::from("lit"),
                 OsString::from("--mode"),
                 OsString::from("normals"),
-                model,
+                model.clone(),
             ])
             .unwrap_err()
             .is_usage()
+        );
+
+        // Repeats --light with auto-suffix and {light} placeholder.
+        let multi_light = parse([
+            OsString::from("--output"),
+            OsString::from("out/render.png"),
+            OsString::from("--light"),
+            OsString::from("0,0"),
+            OsString::from("--light"),
+            OsString::from("90,45"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(multi_light.passes.len(), 2);
+        assert_eq!(
+            multi_light
+                .passes
+                .iter()
+                .map(|p| (p.light, p.output.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    Some(LightAngle {
+                        yaw_deg: 0.0,
+                        pitch_deg: 0.0
+                    }),
+                    PathBuf::from("out/render-front-0,0-lit.png")
+                ),
+                (
+                    Some(LightAngle {
+                        yaw_deg: 90.0,
+                        pitch_deg: 45.0
+                    }),
+                    PathBuf::from("out/render-front-90,45-lit.png")
+                ),
+            ]
+        );
+
+        let light_placeholder = parse([
+            OsString::from("--output"),
+            OsString::from("renders/{view}-{light}-{mode}.png"),
+            OsString::from("--light"),
+            OsString::from("-45,30"),
+            model,
+        ])
+        .unwrap();
+        assert_eq!(
+            light_placeholder.passes[0].output,
+            PathBuf::from("renders/front--45,30-lit.png")
         );
     }
 }

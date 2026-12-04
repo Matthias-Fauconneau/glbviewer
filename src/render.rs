@@ -130,6 +130,7 @@ fn prepare_capture_pass(
     mut pass_gen: ResMut<PassGeneration>,
     mut state: ResMut<CaptureState>,
     camera: Option<Single<(&mut Transform, &mut Projection, &mut Camera, &mut RenderTarget), With<Camera3d>>>,
+    sun: Option<Single<&mut Transform, (With<DirectionalLight>, Without<Camera3d>)>>,
 ) {
     if state.phase != CapturePhase::NeedsPrepare {
         return;
@@ -156,6 +157,9 @@ fn prepare_capture_pass(
         if let Some(target) = targets.for_mode(pass.mode) {
             **render_target = RenderTarget::Image(target.into());
         }
+    }
+    if let Some(mut sun_transform) = sun {
+        **sun_transform = lighting::sun_transform(pass.light);
     }
 
     pass_gen.0 += 1;
@@ -443,6 +447,7 @@ mod tests {
                 msaa: None,
                 passes: vec![RenderPass {
                     view: ViewAngle::default(),
+                    light: None,
                     mode: RenderMode::Lit,
                     output: PathBuf::from("out.png"),
                 }],

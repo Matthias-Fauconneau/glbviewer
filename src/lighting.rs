@@ -7,7 +7,7 @@ use bevy::{
 
 use crate::{
     camera,
-    cli::CliOptions,
+    cli::{CliOptions, LightAngle},
     model::ModelBounds,
 };
 
@@ -30,6 +30,16 @@ impl Plugin for LightingPlugin {
     }
 }
 
+/// Returns the world-space sun [`Transform`] for `light`, or the default angled
+/// overhead sun when `None`.
+pub fn sun_transform(light: Option<LightAngle>) -> Transform {
+    if let Some(light) = light {
+        Transform::from_rotation(light.rotation())
+    } else {
+        Transform::from_xyz(2.0, 4.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y)
+    }
+}
+
 /// The sun: when `--light` is given, shines from that angle in world/scene
 /// space. Otherwise it defaults to high and off to one side in world space,
 /// staying fixed while the camera orbits around the model.
@@ -39,15 +49,8 @@ fn spawn_sun(mut commands: Commands, options: Option<Res<CliOptions>>) {
         shadow_maps_enabled: true,
         ..default()
     };
-
-    if let Some(light) = options.and_then(|options| options.light) {
-        commands.spawn((sun, Transform::from_rotation(light.rotation())));
-    } else {
-        commands.spawn((
-            sun,
-            Transform::from_xyz(2.0, 4.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y),
-        ));
-    }
+    let light = options.and_then(|options| options.light);
+    commands.spawn((sun, sun_transform(light)));
 }
 
 /// The default shadow cascades are sized for large outdoor scenes; fit a
