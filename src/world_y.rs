@@ -10,12 +10,14 @@ use bevy::{
     shader::ShaderRef,
 };
 
-use crate::cli::RenderMode;
+use crate::cli::{CliOptions, RenderMode};
 
 const WORLD_Y_SHADER_HANDLE: Handle<Shader> =
     uuid_handle!("4d9b2c1e-7a3f-48b0-a1e5-9c2d6f8b3e1a");
 
 const WORLD_Y_SHADER_SOURCE: &str = r#"
+@group(3) @binding(0) var<uniform> scale: f32;
+
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
     @location(0) world_position: vec4<f32>,
@@ -23,7 +25,7 @@ struct VertexOutput {
 
 @fragment
 fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
-    let y = clamp(in.world_position.y, 0.0, 1.0);
+    let y = clamp(in.world_position.y * scale, 0.0, 1.0);
     return vec4<f32>(y, y, y, 1.0);
 }
 "#;
@@ -83,10 +85,21 @@ impl From<&WorldYMaterial> for WorldYMaterialKey {
 
 /// Unlit material that outputs raw world-space Y height clamped to `[0, 1]`
 /// in linear space.
-#[derive(Asset, TypePath, AsBindGroup, Debug, Clone, Default)]
+#[derive(Asset, TypePath, AsBindGroup, Debug, Clone)]
 #[bind_group_data(WorldYMaterialKey)]
 pub struct WorldYMaterial {
+    #[uniform(0)]
+    pub scale: f32,
     pub double_sided: bool,
+}
+
+impl Default for WorldYMaterial {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            double_sided: false,
+        }
+    }
 }
 
 impl Material for WorldYMaterial {
@@ -110,14 +123,20 @@ impl Material for WorldYMaterial {
 fn init_world_y(
     mut commands: Commands,
     mut materials: Option<ResMut<Assets<WorldYMaterial>>>,
+    options: Option<Res<CliOptions>>,
 ) {
     let Some(materials) = materials.as_mut() else {
         return;
     };
+    let scale = options.as_deref().and_then(|o| o.scale).unwrap_or(1.0);
     let single_sided = materials.add(WorldYMaterial {
+        scale,
         double_sided: false,
     });
-    let double_sided = materials.add(WorldYMaterial { double_sided: true });
+    let double_sided = materials.add(WorldYMaterial {
+        scale,
+        double_sided: true,
+    });
     commands.insert_resource(WorldYMaterials {
         single_sided,
         double_sided,
