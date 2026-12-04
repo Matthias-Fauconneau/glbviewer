@@ -59,6 +59,32 @@ impl CaptureTargets {
             _ => self.rgba8.clone(),
         }
     }
+
+    /// Returns an offscreen render target for `mode` with exact `(width, height)`
+    /// dimensions, recreating the backing image if the size changed.
+    pub fn ensure_target(
+        &mut self,
+        images: &mut Assets<Image>,
+        mode: RenderMode,
+        width: u32,
+        height: u32,
+    ) -> Handle<Image> {
+        let fmt = target_format(mode);
+        let slot = match fmt {
+            TextureFormat::Rgba16Float => &mut self.rgba16f,
+            _ => &mut self.rgba8,
+        };
+        if let Some(handle) = slot.as_ref()
+            && let Some(img) = images.get(handle)
+            && img.width() == width
+            && img.height() == height
+        {
+            return handle.clone();
+        }
+        let handle = images.add(Image::new_target_texture(width, height, fmt, None));
+        *slot = Some(handle.clone());
+        handle
+    }
 }
 
 /// Returns the offscreen render target [`TextureFormat`] for `mode`.
@@ -136,6 +162,8 @@ fn spawn_camera(
             error!("offscreen rendering requires Bevy's image assets");
             return;
         };
+        let init_w = options.resolution.unwrap_or(options.size.width);
+        let init_h = options.resolution.unwrap_or(options.size.height);
         let needs_rgba8 = options
             .passes
             .iter()
@@ -147,16 +175,16 @@ fn spawn_camera(
         let targets = CaptureTargets {
             rgba8: needs_rgba8.then(|| {
                 images.add(Image::new_target_texture(
-                    options.size.width,
-                    options.size.height,
+                    init_w,
+                    init_h,
                     TextureFormat::Rgba8UnormSrgb,
                     None,
                 ))
             }),
             rgba16f: needs_rgba16f.then(|| {
                 images.add(Image::new_target_texture(
-                    options.size.width,
-                    options.size.height,
+                    init_w,
+                    init_h,
                     TextureFormat::Rgba16Float,
                     None,
                 ))
@@ -297,6 +325,111 @@ pub fn frame_camera_for_rotation(
     }
 }
 
+/// Fitted orthographic view parameters for `--resolution`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OrthoFit {
+    pub width: u32,
+    pub height: u32,
+    pub base_resolution: u32,
+    /// Offset of the rendered image center from the world origin `(0, 0, 0)`
+    /// in screen-space pixels (`+X` right, `+Y` down).
+    pub center_offset_px: [f32; 2],
+    pub exact_world_width: f32,
+    pub exact_world_height: f32,
+    pub center_vx: f32,
+    pub center_vy: f32,
+}
+
+/// Computes an orthographic view frustum and pixel dimensions from `points`
+/// in pivot space so the mesh is unclipped without lowering resolution.
+pub fn compute_ortho_fit(
+    points: &[Vec3],
+    rotation: Quat,
+    base_resolution: u32,
+    scale: Option<f32>,
+) -> OrthoFit {
+    let inv_rot = rotation.inverse();
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &p in points {
+        let v = inv_rot * p;
+        min_x = min_x.min(v.x);
+        max_x = max_x.max(v.x);
+        min_y = min_y.min(v.y);
+        max_y = max_y.max(v.y);
+    }
+    if !min_x.is_finite() {
+        min_x = -0.5;
+        max_x = 0.5;
+        min_y = -0.5;
+        max_y = 0.5;
+    }
+
+    let (fit_min_x, fit_max_x, fit_min_y, fit_max_y, ppu) = if let Some(s) = scale {
+        let nom_half = 0.5 / s;
+        (
+            (-nom_half).min(min_x),
+            nom_half.max(max_x),
+            (-nom_half).min(min_y),
+            nom_half.max(max_y),
+            (base_resolution as f32) * s,
+        )
+    } else {
+        let fit_w = (max_x - min_x).max(1e-3);
+        let fit_h = (max_y - min_y).max(1e-3);
+        (
+            min_x,
+            max_x,
+            min_y,
+            max_y,
+            (base_resolution as f32) / fit_w.min(fit_h),
+        )
+    };
+
+    let width = ((fit_max_x - fit_min_x) * ppu).ceil().max(1.0) as u32;
+    let height = ((fit_max_y - fit_min_y) * ppu).ceil().max(1.0) as u32;
+    let exact_world_width = (width as f32) / ppu;
+    let exact_world_height = (height as f32) / ppu;
+    let center_vx = 0.5 * (fit_min_x + fit_max_x);
+    let center_vy = 0.5 * (fit_min_y + fit_max_y);
+
+    OrthoFit {
+        width,
+        height,
+        base_resolution,
+        center_offset_px: [center_vx * ppu, -center_vy * ppu],
+        exact_world_width,
+        exact_world_height,
+        center_vx,
+        center_vy,
+    }
+}
+
+/// Positions and scales an orthographic camera to match `fit`.
+pub fn frame_camera_for_ortho_fit(
+    bounds: &ModelBounds,
+    transform: &mut Transform,
+    projection: &mut Projection,
+    rotation: Quat,
+    fit: &OrthoFit,
+) {
+    let aspect = fit.width as f32 / fit.height as f32;
+    let distance = fit_distance(bounds.radius, FOV, aspect);
+    let center_vz = (rotation.inverse() * bounds.center).z;
+    let target = rotation * Vec3::new(fit.center_vx, fit.center_vy, center_vz);
+    *transform = Transform::from_translation(target + rotation * Vec3::new(0.0, 0.0, distance))
+        .with_rotation(rotation);
+    if let Projection::Orthographic(orthographic) = projection {
+        orthographic.scaling_mode = ScalingMode::Fixed {
+            width: fit.exact_world_width,
+            height: fit.exact_world_height,
+        };
+        orthographic.far = (distance + bounds.radius * 2.0).max(1000.0);
+    }
+}
+
 /// Zooms by narrowing the perspective field of view or scaling the
 /// orthographic projection, so that zooming in never moves the camera inside
 /// the model.
@@ -407,6 +540,7 @@ mod tests {
             },
             output: None,
             size: RenderSize::default(),
+            resolution: None,
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),
@@ -464,6 +598,7 @@ mod tests {
             },
             output: None,
             size: RenderSize::default(),
+            resolution: None,
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),
@@ -592,6 +727,7 @@ mod tests {
             },
             output: None,
             size: RenderSize::default(),
+            resolution: None,
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),
@@ -612,5 +748,23 @@ mod tests {
         app.update();
         let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
         assert_eq!(*query.single(app.world()).unwrap(), Msaa::Sample8);
+    }
+
+    #[test]
+    fn ortho_fit_expands_only_around_nominal_scale_box_and_tracks_offset() {
+        // Nominal box with scale = 1/12 is [-6, 6] x [-6, 6], base_res = 512 => ppu = 512/12.
+        // Mesh extends up to y = +9 (3 units past +6) and stays within [-4, 4] on X.
+        let points = vec![
+            Vec3::new(-4.0, -3.0, 0.0),
+            Vec3::new(4.0, 9.0, 0.0),
+        ];
+        let fit = compute_ortho_fit(&points, Quat::IDENTITY, 512, Some(1.0 / 12.0));
+        // X stays at nominal 12 units -> 512 px, centered at 0.
+        assert_eq!(fit.width, 512);
+        // Y expands from [-6, 6] to [-6, 9] = 15 units -> 15/12 * 512 = 640 px.
+        assert_eq!(fit.height, 640);
+        // Center is at vy = +1.5 -> screen offset is -1.5 * (512/12) = -64 px.
+        assert!((fit.center_offset_px[0]).abs() < 1e-4);
+        assert!((fit.center_offset_px[1] + 64.0).abs() < 1e-4);
     }
 }

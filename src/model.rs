@@ -4,6 +4,7 @@ use bevy::{
     asset::{LoadState, RecursiveDependencyLoadState},
     camera::primitives::Aabb,
     math::Affine3A,
+    mesh::VertexAttributeValues,
     prelude::*,
 };
 
@@ -46,6 +47,10 @@ pub struct ModelBounds {
     pub center: Vec3,
     pub radius: f32,
 }
+
+/// Pivot-space mesh vertices of the loaded model for exact view-space bounds.
+#[derive(Resource, Debug, Clone, Default)]
+pub struct ModelPoints(pub Vec<Vec3>);
 
 /// Inserted once the glTF asset and all of its recursive dependencies
 /// (buffers, textures, materials, scenes) have finished loading.
@@ -142,6 +147,7 @@ fn reload_model(
         .entity(*pivot)
         .with_child((Model, WorldAssetRoot(scene)));
     commands.remove_resource::<ModelBounds>();
+    commands.remove_resource::<ModelPoints>();
     commands.remove_resource::<ModelAssetsLoaded>();
 }
 
@@ -174,24 +180,63 @@ fn measure_model(
     model: Single<Entity, With<Model>>,
     pivot: Single<&GlobalTransform, With<Pivot>>,
     children: Query<&Children>,
-    meshes: Query<(&Aabb, &GlobalTransform)>,
+    meshes: Query<(&Aabb, &GlobalTransform, Option<&Mesh3d>)>,
+    mesh_assets: Option<Res<Assets<Mesh>>>,
 ) {
     let model = model.into_inner();
 
     // Measure in pivot space so that rotating the model before it finished
     // loading doesn't skew the centring.
     let to_pivot = pivot.affine().inverse();
-    let boxes = children
+    let entries: Vec<(Aabb, Affine3A, Option<Handle<Mesh>>)> = children
         .iter_descendants(model)
         .filter_map(|entity| meshes.get(entity).ok())
-        .map(|(aabb, transform)| (*aabb, to_pivot * transform.affine()));
+        .map(|(aabb, transform, mesh3d)| {
+            (
+                *aabb,
+                to_pivot * transform.affine(),
+                mesh3d.map(|m| m.0.clone()),
+            )
+        })
+        .collect();
 
-    let Some((center, radius)) = bounding_sphere(boxes) else {
+    let Some((center, radius)) =
+        bounding_sphere(entries.iter().map(|(aabb, tf, _)| (*aabb, *tf)))
+    else {
         // Not spawned yet, or bounds not computed yet; try again next frame.
         return;
     };
 
+    let mut points = Vec::new();
+    for (aabb, tf, mesh_handle) in &entries {
+        if let Some(positions) = mesh_handle
+            .as_ref()
+            .and_then(|h| mesh_assets.as_ref().and_then(|assets| assets.get(h)))
+            .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_POSITION))
+            .and_then(|attr| match attr {
+                VertexAttributeValues::Float32x3(pts) => Some(pts),
+                _ => None,
+            })
+        {
+            points.reserve(positions.len());
+            for &[x, y, z] in positions {
+                points.push(tf.transform_point3(Vec3::new(x, y, z)));
+            }
+        } else {
+            let (c, half) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+            for i in 0..8 {
+                let sign = Vec3::new(
+                    if i & 1 == 0 { -1.0 } else { 1.0 },
+                    if i & 2 == 0 { -1.0 } else { 1.0 },
+                    if i & 4 == 0 { -1.0 } else { 1.0 },
+                );
+                points.push(tf.transform_point3(c + half * sign));
+            }
+        }
+    }
+
     commands.insert_resource(ModelBounds { center, radius });
+    commands.insert_resource(ModelPoints(points));
 }
 
 /// Centre and radius of a sphere enclosing all the given local-space boxes

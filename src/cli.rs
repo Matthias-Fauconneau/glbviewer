@@ -149,6 +149,7 @@ pub struct CliOptions {
     pub model: ModelPath,
     pub output: Option<PathBuf>,
     pub size: RenderSize,
+    pub resolution: Option<u32>,
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
     pub view_control: ViewControl,
@@ -232,6 +233,17 @@ struct CliArgs {
     #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
     size: Option<RenderSize>,
 
+    /// Base pixel resolution for --ortho renders; fits the view-space bounding box without lowering resolution and writes sidecar .json metadata.
+    #[arg(
+        long,
+        value_name = "SIZE",
+        requires = "output",
+        requires = "ortho",
+        conflicts_with = "size",
+        value_parser = parse_resolution
+    )]
+    resolution: Option<u32>,
+
     /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH> in degrees.
     #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_spec)]
     view: Vec<ViewSpec>,
@@ -312,6 +324,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         model,
         output: parsed.output,
         size: parsed.size.unwrap_or_default(),
+        resolution: parsed.resolution,
         view: views[0].angle,
         light: lights[0].angle,
         view_control: parsed.view_control,
@@ -520,6 +533,10 @@ fn parse_size_dimension(value: &str) -> Option<u32> {
         .then_some(parsed as u32)
 }
 
+fn parse_resolution(value: &str) -> Result<u32, String> {
+    parse_size_dimension(value).ok_or_else(|| format!("invalid resolution '{value}'"))
+}
+
 fn parse_scale(value: &str) -> Result<f32, String> {
     let parsed = meval::eval_str(value).map_err(|_| format!("invalid scale '{value}'"))? as f32;
     (parsed.is_finite() && parsed > 0.0)
@@ -652,6 +669,7 @@ mod tests {
         let options = parse([valid_model().into_os_string()]).unwrap();
         assert_eq!(options.output, None);
         assert_eq!(options.size, RenderSize::default());
+        assert_eq!(options.resolution, None);
         assert_eq!(options.view, ViewAngle::default());
         assert_eq!(options.light, None);
         assert_eq!(options.view_control, ViewControl::Turntable);
@@ -1296,6 +1314,50 @@ mod tests {
         assert_eq!(
             light_placeholder.passes[0].output,
             PathBuf::from("renders/front--45,30-lit.png")
+        );
+    }
+
+    #[test]
+    fn parses_resolution_with_ortho_and_rejects_conflicts() {
+        let model = valid_model().into_os_string();
+        let ok = parse([
+            OsString::from("--output"),
+            OsString::from("out.png"),
+            OsString::from("--ortho"),
+            OsString::from("--resolution"),
+            OsString::from("512"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(ok.resolution, Some(512));
+
+        // Requires --ortho
+        assert!(
+            parse([
+                OsString::from("--output"),
+                OsString::from("out.png"),
+                OsString::from("--resolution"),
+                OsString::from("512"),
+                model.clone(),
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+
+        // Conflicts with --size
+        assert!(
+            parse([
+                OsString::from("--output"),
+                OsString::from("out.png"),
+                OsString::from("--ortho"),
+                OsString::from("--size"),
+                OsString::from("512"),
+                OsString::from("--resolution"),
+                OsString::from("512"),
+                model,
+            ])
+            .unwrap_err()
+            .is_usage()
         );
     }
 }

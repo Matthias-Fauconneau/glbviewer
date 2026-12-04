@@ -436,6 +436,7 @@ mod tests {
             },
             output: None,
             size: RenderSize::default(),
+            resolution: None,
             view: ViewAngle::default(),
             light: None,
             view_control: ViewControl::default(),

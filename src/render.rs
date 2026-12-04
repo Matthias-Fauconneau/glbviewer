@@ -25,7 +25,7 @@ use crate::{
     camera::{self, CameraSyncSet, CaptureTargets},
     cli::{CliOptions, RenderMode},
     lighting,
-    model::{ModelAssetsLoaded, ModelBounds},
+    model::{ModelAssetsLoaded, ModelBounds, ModelPoints},
     normals::NormalsSyncSet,
     shadow::ShadowSyncSet,
     world_y::WorldYSyncSet,
@@ -97,10 +97,19 @@ enum CapturePhase {
     WaitingForScreenshot,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct RenderMetadata {
+    width: u32,
+    height: u32,
+    base_resolution: u32,
+    center_offset_px: [f32; 2],
+}
+
 #[derive(Resource, Default)]
 struct CaptureState {
     index: usize,
     phase: CapturePhase,
+    current_meta: Option<RenderMetadata>,
 }
 
 fn extract_pass_generation(
@@ -123,8 +132,10 @@ fn check_pipelines_ready(
 #[allow(clippy::too_many_arguments)]
 fn prepare_capture_pass(
     options: Res<CliOptions>,
-    targets: Option<Res<CaptureTargets>>,
+    mut targets: Option<ResMut<CaptureTargets>>,
+    mut images: Option<ResMut<Assets<Image>>>,
     bounds: Option<Res<ModelBounds>>,
+    points: Option<Res<ModelPoints>>,
     assets_loaded: Option<Res<ModelAssetsLoaded>>,
     mut render_mode: ResMut<RenderMode>,
     mut pass_gen: ResMut<PassGeneration>,
@@ -138,25 +149,58 @@ fn prepare_capture_pass(
     let Some(pass) = options.passes.get(state.index) else {
         return;
     };
-    let (Some(targets), Some(bounds), Some(_)) = (targets, bounds, assets_loaded) else {
+    let (Some(targets), Some(bounds), Some(_)) = (targets.as_deref_mut(), bounds, assets_loaded)
+    else {
         return;
     };
+    if options.resolution.is_some() && points.is_none() {
+        return;
+    }
 
     *render_mode = pass.mode;
     if let Some(mut camera) = camera {
         let (ref mut transform, ref mut projection, ref mut cam, ref mut render_target) = *camera;
-        camera::frame_camera_for_rotation(
-            &bounds,
-            transform,
-            projection,
-            pass.view.camera_rotation(),
-            options.size,
-            options.scale,
-        );
-        cam.clear_color = ClearColorConfig::Custom(camera::clear_color_for_mode(pass.mode));
-        if let Some(target) = targets.for_mode(pass.mode) {
+        if let Some(base_res) = options.resolution {
+            let Some(images) = images.as_deref_mut() else {
+                return;
+            };
+            let pts = points.as_ref().expect("checked above");
+            let fit = camera::compute_ortho_fit(
+                &pts.0,
+                pass.view.camera_rotation(),
+                base_res,
+                options.scale,
+            );
+            camera::frame_camera_for_ortho_fit(
+                &bounds,
+                transform,
+                projection,
+                pass.view.camera_rotation(),
+                &fit,
+            );
+            let target = targets.ensure_target(images, pass.mode, fit.width, fit.height);
             **render_target = RenderTarget::Image(target.into());
+            state.current_meta = Some(RenderMetadata {
+                width: fit.width,
+                height: fit.height,
+                base_resolution: fit.base_resolution,
+                center_offset_px: fit.center_offset_px,
+            });
+        } else {
+            camera::frame_camera_for_rotation(
+                &bounds,
+                transform,
+                projection,
+                pass.view.camera_rotation(),
+                options.size,
+                options.scale,
+            );
+            if let Some(target) = targets.for_mode(pass.mode) {
+                **render_target = RenderTarget::Image(target.into());
+            }
+            state.current_meta = None;
         }
+        cam.clear_color = ClearColorConfig::Custom(camera::clear_color_for_mode(pass.mode));
     }
     if let Some(mut sun_transform) = sun {
         **sun_transform = lighting::sun_transform(pass.light);
@@ -191,6 +235,7 @@ fn request_capture(
     state.phase = CapturePhase::WaitingForScreenshot;
     let total_passes = options.passes.len();
     let pass_index = state.index;
+    let current_meta = state.current_meta;
     let grayscale_16 = pass.mode == RenderMode::WorldY;
     commands
         .spawn(Screenshot::image(target))
@@ -198,7 +243,14 @@ fn request_capture(
             move |event: On<ScreenshotCaptured>,
                   mut state: ResMut<CaptureState>,
                   mut exit: MessageWriter<AppExit>| {
-                match save_png(&event.image, &pass.output, grayscale_16) {
+                let png_res = save_png(&event.image, &pass.output, grayscale_16);
+                let meta_res = match (png_res, current_meta) {
+                    (Ok(()), Some(meta)) => {
+                        save_metadata(&meta, &pass.output.with_extension("json"))
+                    }
+                    (res, _) => res,
+                };
+                match meta_res {
                     Ok(()) => {
                         info!("Saved render to {}", pass.output.display());
                         if pass_index + 1 < total_passes {
@@ -218,6 +270,24 @@ fn request_capture(
                 }
             },
         );
+}
+
+fn save_metadata(
+    meta: &RenderMetadata,
+    path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
+    let json = serde_json::json!({
+        "width": meta.width,
+        "height": meta.height,
+        "base_resolution": meta.base_resolution,
+        "center_offset_px": meta.center_offset_px,
+    });
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    serde_json::to_writer_pretty(&mut file, &json)?;
+    Ok(())
 }
 
 fn save_png(
@@ -438,6 +508,7 @@ mod tests {
                 },
                 output: Some(PathBuf::from("out.png")),
                 size: RenderSize::default(),
+                resolution: None,
                 view: ViewAngle::default(),
                 light: None,
                 view_control: ViewControl::default(),

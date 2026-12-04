@@ -100,6 +100,7 @@ mod tests {
             },
             output: None,
             size: RenderSize::default(),
+            resolution: None,
             view,
             light: Some(light),
             view_control: ViewControl::default(),
