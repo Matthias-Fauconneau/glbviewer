@@ -44,9 +44,40 @@ impl Plugin for CameraPlugin {
 #[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CameraSyncSet;
 
-/// Offscreen image used by the one-shot render path.
-#[derive(Resource)]
-pub struct CaptureTarget(pub Handle<Image>);
+/// Offscreen images used by the multi-pass capture path, keyed by target format.
+#[derive(Resource, Default)]
+pub struct CaptureTargets {
+    pub rgba8: Option<Handle<Image>>,
+    pub rgba16f: Option<Handle<Image>>,
+}
+
+impl CaptureTargets {
+    /// Returns the offscreen render target handle matching `mode`.
+    pub fn for_mode(&self, mode: RenderMode) -> Option<Handle<Image>> {
+        match target_format(mode) {
+            TextureFormat::Rgba16Float => self.rgba16f.clone(),
+            _ => self.rgba8.clone(),
+        }
+    }
+}
+
+/// Returns the offscreen render target [`TextureFormat`] for `mode`.
+pub fn target_format(mode: RenderMode) -> TextureFormat {
+    if matches!(mode, RenderMode::Normals | RenderMode::WorldY) {
+        TextureFormat::Rgba16Float
+    } else {
+        TextureFormat::Rgba8UnormSrgb
+    }
+}
+
+/// Returns the background clear color for `mode`.
+pub fn clear_color_for_mode(mode: RenderMode) -> Color {
+    if mode == RenderMode::WorldY {
+        Color::srgba(0.0, 0.0, 0.0, 0.0)
+    } else {
+        Color::srgba(0.15, 0.15, 0.18, 0.0)
+    }
+}
 
 /// Stores a camera's original [`Msaa`] while a 1-sample data mode (`Normals` or
 /// `WorldY`) is active so multisampling can be restored when leaving it.
@@ -100,35 +131,50 @@ fn spawn_camera(
     let transform =
         Transform::from_translation(rotation * Vec3::new(0.0, 0.0, 5.0)).with_rotation(rotation);
 
-    if let Some(options) = options.as_ref().filter(|options| options.output.is_some()) {
+    if let Some(options) = options.as_ref().filter(|options| !options.passes.is_empty()) {
         let Some(images) = images.as_mut() else {
             error!("offscreen rendering requires Bevy's image assets");
             return;
         };
-        let format = if matches!(options.mode, RenderMode::Normals | RenderMode::WorldY) {
-            TextureFormat::Rgba16Float
-        } else {
-            TextureFormat::Rgba8UnormSrgb
+        let needs_rgba8 = options
+            .passes
+            .iter()
+            .any(|pass| target_format(pass.mode) == TextureFormat::Rgba8UnormSrgb);
+        let needs_rgba16f = options
+            .passes
+            .iter()
+            .any(|pass| target_format(pass.mode) == TextureFormat::Rgba16Float);
+        let targets = CaptureTargets {
+            rgba8: needs_rgba8.then(|| {
+                images.add(Image::new_target_texture(
+                    options.size.width,
+                    options.size.height,
+                    TextureFormat::Rgba8UnormSrgb,
+                    None,
+                ))
+            }),
+            rgba16f: needs_rgba16f.then(|| {
+                images.add(Image::new_target_texture(
+                    options.size.width,
+                    options.size.height,
+                    TextureFormat::Rgba16Float,
+                    None,
+                ))
+            }),
         };
-        let clear_color = if options.mode == RenderMode::WorldY {
-            Color::srgba(0.0, 0.0, 0.0, 0.0)
-        } else {
-            Color::srgba(0.15, 0.15, 0.18, 0.0)
-        };
+        let first_pass = &options.passes[0];
+        let clear_color = clear_color_for_mode(first_pass.mode);
         let msaa = options.msaa.unwrap_or_else(|| {
-            if uses_single_sample_default(options.mode) {
+            if uses_single_sample_default(first_pass.mode) {
                 Msaa::Off
             } else {
                 Msaa::default()
             }
         });
-        let target = images.add(Image::new_target_texture(
-            options.size.width,
-            options.size.height,
-            format,
-            None,
-        ));
-        commands.insert_resource(CaptureTarget(target.clone()));
+        let target = targets
+            .for_mode(first_pass.mode)
+            .expect("allocated target for first pass");
+        commands.insert_resource(targets);
         commands.spawn((
             Camera3d::default(),
             msaa,
@@ -213,11 +259,23 @@ pub fn frame_model(
         .as_deref()
         .map_or_else(RenderSize::default, |options| options.size);
     let scale = options.as_deref().and_then(|options| options.scale);
-    let aspect = size.width as f32 / size.height as f32;
-    let fit_dist = fit_distance(bounds.radius, FOV, aspect);
     let (transform, projection) = &mut *camera;
     let rotation = transform.rotation;
-    let is_ortho = matches!(&**projection, Projection::Orthographic(_));
+    frame_camera_for_rotation(&bounds, transform, projection, rotation, size, scale);
+}
+
+/// Positions and scales a camera looking at `bounds` from `rotation`.
+pub fn frame_camera_for_rotation(
+    bounds: &ModelBounds,
+    transform: &mut Transform,
+    projection: &mut Projection,
+    rotation: Quat,
+    size: RenderSize,
+    scale: Option<f32>,
+) {
+    let aspect = size.width as f32 / size.height as f32;
+    let fit_dist = fit_distance(bounds.radius, FOV, aspect);
+    let is_ortho = matches!(*projection, Projection::Orthographic(_));
     let distance = match (scale, is_ortho) {
         // In orthographic projection, distance doesn't affect apparent size;
         // keep the camera outside the model's bounding sphere so it isn't clipped.
@@ -226,10 +284,10 @@ pub fn frame_model(
         // diameter (1 / scale) rather than autofitting to `bounds.radius`.
         (Some(scale), false) => fit_distance(0.5 / scale, FOV, aspect),
     };
-    **transform =
+    *transform =
         Transform::from_translation(bounds.center + rotation * Vec3::new(0.0, 0.0, distance))
             .with_rotation(rotation);
-    if let Projection::Orthographic(orthographic) = &mut **projection {
+    if let Projection::Orthographic(orthographic) = projection {
         let diameter = scale.map_or(2.0 * bounds.radius * FRAME_MARGIN, |scale| 1.0 / scale);
         orthographic.scaling_mode = ScalingMode::AutoMin {
             min_width: diameter,
@@ -356,6 +414,7 @@ mod tests {
             ortho: true,
             scale: None,
             msaa: None,
+            passes: Vec::new(),
         })
         .add_plugins((MinimalPlugins, CameraPlugin));
 
@@ -412,6 +471,7 @@ mod tests {
             ortho,
             scale: Some(scale),
             msaa: None,
+            passes: Vec::new(),
         };
 
         // Orthographic: scaling mode uses 1 / scale regardless of model radius.
@@ -539,6 +599,7 @@ mod tests {
             ortho: false,
             scale: None,
             msaa: Some(Msaa::Sample8),
+            passes: Vec::new(),
         })
         .add_plugins((MinimalPlugins, CameraPlugin));
         app.update();

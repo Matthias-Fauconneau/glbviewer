@@ -283,3 +283,59 @@ fn renders_the_example_cube_shadow_to_transparent_png() {
 
     std::fs::remove_file(output).unwrap();
 }
+
+/// Exercises multiple `--view` and `--mode` passes in a single invocation.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_multiple_view_and_mode_passes() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let dir = std::env::temp_dir().join(format!(
+        "glbviewer-multipass-{}-{}",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let template = dir.join("{view}-{mode}.png");
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args([
+            "--view",
+            "front",
+            "--view",
+            "top",
+            "--mode",
+            "lit",
+            "--mode",
+            "normals",
+            "--output",
+            template.to_str().unwrap(),
+            "--size",
+            "160x120",
+        ])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let front_lit = image::open(dir.join("front-lit.png")).unwrap();
+    assert_eq!(front_lit.color(), image::ColorType::Rgba8);
+    let front_normals = image::open(dir.join("front-normals.png")).unwrap();
+    assert_eq!(front_normals.color(), image::ColorType::Rgba16);
+    let top_lit = image::open(dir.join("top-lit.png")).unwrap();
+    assert_eq!(top_lit.color(), image::ColorType::Rgba8);
+    let top_normals = image::open(dir.join("top-normals.png")).unwrap();
+    assert_eq!(top_normals.color(), image::ColorType::Rgba16);
+
+    // Front and top normals should differ at the center pixel (different faces visible).
+    let front_center = front_normals.to_rgba16().get_pixel(80, 60).0;
+    let top_center = top_normals.to_rgba16().get_pixel(80, 60).0;
+    assert_ne!(front_center, top_center);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

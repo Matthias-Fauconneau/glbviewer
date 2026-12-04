@@ -1,8 +1,8 @@
 //! Command-line argument handling.
 
 use bevy::prelude::{Msaa, Quat, Resource};
-use clap::{Parser, ValueEnum};
-use std::{ffi::OsString, fmt, io, path::PathBuf};
+use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
+use std::{collections::HashSet, ffi::OsString, fmt, io, path::{Path, PathBuf}};
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +106,33 @@ impl RenderMode {
     pub fn toggle(&mut self, target: Self) {
         *self = if *self == target { Self::Lit } else { target };
     }
+
+    /// Returns the CLI kebab-case name for this mode.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Lit => "lit",
+            Self::Albedo => "albedo",
+            Self::Normals => "normals",
+            Self::WorldY => "world-y",
+            Self::UvGrid => "uv-grid",
+            Self::Shadow => "shadow",
+        }
+    }
+}
+
+/// A single `(view, mode)` offscreen render pass and its resolved output path.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderPass {
+    pub view: ViewAngle,
+    pub mode: RenderMode,
+    pub output: PathBuf,
+}
+
+/// Parsed `--view` value with both its camera angles and canonical label.
+#[derive(Debug, Clone, PartialEq)]
+struct ViewSpec {
+    name: String,
+    angle: ViewAngle,
 }
 
 /// Parsed command-line options, independent of the argument parsing library.
@@ -121,6 +148,7 @@ pub struct CliOptions {
     pub ortho: bool,
     pub scale: Option<f32>,
     pub msaa: Option<Msaa>,
+    pub passes: Vec<RenderPass>,
 }
 
 #[derive(Debug)]
@@ -175,9 +203,13 @@ impl std::error::Error for CliError {}
     version,
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
     after_long_help = "Saved renders have a transparent background and never overwrite existing files.\n\
-        With --output, --mode normals saves a 16-bit PNG, --mode world-y saves a\n\
-        single-channel 16-bit grayscale PNG, and --mode shadow outputs directional\n\
-        sun shadow-map visibility without diffuse shading."
+        With --output, --view and --mode may be repeated to render the Cartesian\n\
+        product of all (view, mode) passes. Placeholders {view} and {mode} in\n\
+        --output are expanded per pass; if omitted with multiple passes,\n\
+        -{view}-{mode} is appended before .png. With --output, --mode normals saves\n\
+        a 16-bit PNG, --mode world-y saves a single-channel 16-bit grayscale PNG,\n\
+        and --mode shadow outputs directional sun shadow-map visibility without\n\
+        diffuse shading."
 )]
 struct CliArgs {
     /// Path to the .glb or .gltf model file.
@@ -192,9 +224,9 @@ struct CliArgs {
     #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
     size: Option<RenderSize>,
 
-    /// Initial camera/view orientation: preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH> in degrees.
-    #[arg(long, default_value = "front", allow_hyphen_values = true, value_parser = parse_view)]
-    view: ViewAngle,
+    /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH> in degrees.
+    #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_spec)]
+    view: Vec<ViewSpec>,
 
     /// Directional sun angle as <YAW,PITCH> in degrees in scene space.
     #[arg(long, value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
@@ -204,9 +236,9 @@ struct CliArgs {
     #[arg(long, value_enum, ignore_case = true, default_value_t = ViewControl::Turntable)]
     view_control: ViewControl,
 
-    /// Rendering/visualization mode.
-    #[arg(long, value_enum, ignore_case = true, default_value_t = RenderMode::Lit)]
-    mode: RenderMode,
+    /// Rendering/visualization mode (repeatable with --output).
+    #[arg(long = "mode", value_enum, ignore_case = true)]
+    mode: Vec<RenderMode>,
 
     /// Use an orthographic projection instead of perspective.
     #[arg(long)]
@@ -226,19 +258,106 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let parsed = CliArgs::try_parse_from(std::iter::once(OsString::from("glbviewer")).chain(args))
         .map_err(CliError::Clap)?;
 
+    let views = if parsed.view.is_empty() {
+        vec![ViewSpec {
+            name: "front".to_string(),
+            angle: ViewAngle::default(),
+        }]
+    } else {
+        parsed.view
+    };
+    let modes = if parsed.mode.is_empty() {
+        vec![RenderMode::Lit]
+    } else {
+        parsed.mode
+    };
+
+    if parsed.output.is_none() && (views.len() > 1 || modes.len() > 1) {
+        return Err(CliError::Clap(CliArgs::command().error(
+            ErrorKind::ArgumentConflict,
+            "multiple --view or --mode values require --output",
+        )));
+    }
+
+    let passes = match parsed.output.as_deref() {
+        Some(template) => resolve_passes(template, &views, &modes)?,
+        None => Vec::new(),
+    };
+
     let model = resolve_model(parsed.model)?;
     Ok(CliOptions {
         model,
         output: parsed.output,
         size: parsed.size.unwrap_or_default(),
-        view: parsed.view,
+        view: views[0].angle,
         light: parsed.light,
         view_control: parsed.view_control,
-        mode: parsed.mode,
+        mode: modes[0],
         ortho: parsed.ortho,
         scale: parsed.scale,
         msaa: parsed.msaa,
+        passes,
     })
+}
+
+fn resolve_passes(
+    template: &Path,
+    views: &[ViewSpec],
+    modes: &[RenderMode],
+) -> Result<Vec<RenderPass>, CliError> {
+    let multi_pass = views.len() * modes.len() > 1;
+    let mut passes = Vec::with_capacity(views.len() * modes.len());
+    let mut seen_paths = HashSet::new();
+
+    for view in views {
+        for &mode in modes {
+            let output = resolve_output_path(template, &view.name, mode.as_str(), multi_pass);
+            if !seen_paths.insert(output.clone()) {
+                return Err(CliError::Clap(CliArgs::command().error(
+                    ErrorKind::ValueValidation,
+                    format!(
+                        "multiple passes resolve to the same output path: {}; include both {{view}} and {{mode}} in --output",
+                        output.display()
+                    ),
+                )));
+            }
+            passes.push(RenderPass {
+                view: view.angle,
+                mode,
+                output,
+            });
+        }
+    }
+
+    Ok(passes)
+}
+
+fn resolve_output_path(template: &Path, view_name: &str, mode_name: &str, multi_pass: bool) -> PathBuf {
+    let raw = template.to_string_lossy();
+    if raw.contains("{view}") || raw.contains("{mode}") {
+        return PathBuf::from(
+            raw.replace("{view}", view_name)
+                .replace("{mode}", mode_name),
+        );
+    }
+
+    if !multi_pass {
+        return template.to_path_buf();
+    }
+
+    let ext = template
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("png");
+    let stem = template
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("render");
+    let file_name = format!("{stem}-{view_name}-{mode_name}.{ext}");
+    match template.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+        _ => PathBuf::from(file_name),
+    }
 }
 
 fn parse_output_path(value: &str) -> Result<PathBuf, String> {
@@ -254,36 +373,67 @@ fn parse_output_path(value: &str) -> Result<PathBuf, String> {
     }
 }
 
-fn parse_view(value: &str) -> Result<ViewAngle, String> {
-    let parsed = match value.to_ascii_lowercase().as_str() {
-        "front" => Some(ViewAngle {
-            yaw_deg: 0.0,
-            pitch_deg: 0.0,
+fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
+    let lower = value.trim().to_ascii_lowercase();
+    let parsed = match lower.as_str() {
+        "front" => Some((
+            "front".to_string(),
+            ViewAngle {
+                yaw_deg: 0.0,
+                pitch_deg: 0.0,
+            },
+        )),
+        "back" => Some((
+            "back".to_string(),
+            ViewAngle {
+                yaw_deg: 180.0,
+                pitch_deg: 0.0,
+            },
+        )),
+        "left" => Some((
+            "left".to_string(),
+            ViewAngle {
+                yaw_deg: -90.0,
+                pitch_deg: 0.0,
+            },
+        )),
+        "right" => Some((
+            "right".to_string(),
+            ViewAngle {
+                yaw_deg: 90.0,
+                pitch_deg: 0.0,
+            },
+        )),
+        "top" => Some((
+            "top".to_string(),
+            ViewAngle {
+                yaw_deg: 0.0,
+                pitch_deg: 90.0,
+            },
+        )),
+        "bottom" => Some((
+            "bottom".to_string(),
+            ViewAngle {
+                yaw_deg: 0.0,
+                pitch_deg: -90.0,
+            },
+        )),
+        "iso" | "isometric" => Some((lower, ViewAngle::ISOMETRIC)),
+        _ => parse_yaw_pitch(value).map(|(yaw_deg, pitch_deg)| {
+            (
+                format!("{yaw_deg},{pitch_deg}"),
+                ViewAngle { yaw_deg, pitch_deg },
+            )
         }),
-        "back" => Some(ViewAngle {
-            yaw_deg: 180.0,
-            pitch_deg: 0.0,
-        }),
-        "left" => Some(ViewAngle {
-            yaw_deg: -90.0,
-            pitch_deg: 0.0,
-        }),
-        "right" => Some(ViewAngle {
-            yaw_deg: 90.0,
-            pitch_deg: 0.0,
-        }),
-        "top" => Some(ViewAngle {
-            yaw_deg: 0.0,
-            pitch_deg: 90.0,
-        }),
-        "bottom" => Some(ViewAngle {
-            yaw_deg: 0.0,
-            pitch_deg: -90.0,
-        }),
-        "iso" | "isometric" => Some(ViewAngle::ISOMETRIC),
-        _ => parse_yaw_pitch(value).map(|(yaw_deg, pitch_deg)| ViewAngle { yaw_deg, pitch_deg }),
     };
-    parsed.ok_or_else(|| format!("invalid view '{value}'"))
+    parsed
+        .map(|(name, angle)| ViewSpec { name, angle })
+        .ok_or_else(|| format!("invalid view '{value}'"))
+}
+
+#[cfg(test)]
+fn parse_view(value: &str) -> Result<ViewAngle, String> {
+    parse_view_spec(value).map(|spec| spec.angle)
 }
 
 fn parse_light(value: &str) -> Result<LightAngle, String> {
@@ -971,6 +1121,80 @@ mod tests {
                 OsString::from("1"),
                 OsString::from("--msaa"),
                 OsString::from("4"),
+                model.clone(),
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+    }
+
+    #[test]
+    fn resolves_multiple_view_mode_passes_with_auto_suffix_and_placeholders() {
+        let model = valid_model().into_os_string();
+
+        // Auto-appends -{view}-{mode} before .png when >1 pass and no placeholders are given.
+        let auto = parse([
+            OsString::from("--output"),
+            OsString::from("out/render.png"),
+            OsString::from("--view"),
+            OsString::from("front"),
+            OsString::from("--view"),
+            OsString::from("45,35"),
+            OsString::from("--mode"),
+            OsString::from("lit"),
+            OsString::from("--mode"),
+            OsString::from("normals"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(auto.passes.len(), 4);
+        assert_eq!(
+            auto.passes
+                .iter()
+                .map(|p| (p.mode, p.output.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (RenderMode::Lit, PathBuf::from("out/render-front-lit.png")),
+                (
+                    RenderMode::Normals,
+                    PathBuf::from("out/render-front-normals.png")
+                ),
+                (RenderMode::Lit, PathBuf::from("out/render-45,35-lit.png")),
+                (
+                    RenderMode::Normals,
+                    PathBuf::from("out/render-45,35-normals.png")
+                ),
+            ]
+        );
+
+        // Expands {view} and {mode} placeholders even for a single pass.
+        let templated = parse([
+            OsString::from("--output"),
+            OsString::from("renders/{view}/{mode}.png"),
+            OsString::from("--view"),
+            OsString::from("iso"),
+            OsString::from("--mode"),
+            OsString::from("world-y"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(templated.passes.len(), 1);
+        assert_eq!(
+            templated.passes[0].output,
+            PathBuf::from("renders/iso/world-y.png")
+        );
+
+        // Rejects colliding output paths when placeholders omit a varying axis.
+        assert!(
+            parse([
+                OsString::from("--output"),
+                OsString::from("renders/{view}.png"),
+                OsString::from("--view"),
+                OsString::from("front"),
+                OsString::from("--mode"),
+                OsString::from("lit"),
+                OsString::from("--mode"),
+                OsString::from("normals"),
                 model,
             ])
             .unwrap_err()

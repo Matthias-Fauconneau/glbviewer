@@ -443,6 +443,7 @@ mod tests {
             ortho: true,
             scale: None,
             msaa: None,
+            passes: Vec::new(),
         })
         .add_plugins((
             MinimalPlugins,

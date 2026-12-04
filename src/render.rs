@@ -5,15 +5,16 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
     },
 };
 
 use bevy::{
     app::AppExit,
+    camera::RenderTarget,
     prelude::*,
     render::{
-        Render, RenderApp, RenderSystems,
+        Extract, ExtractSchedule, Render, RenderApp, RenderSystems,
         render_resource::{PipelineCache, TextureFormat},
         view::window::screenshot::{Screenshot, ScreenshotCaptured},
     },
@@ -21,8 +22,8 @@ use bevy::{
 
 use crate::{
     albedo::AlbedoSyncSet,
-    camera::{self, CameraSyncSet, CaptureTarget},
-    cli::CliOptions,
+    camera::{self, CameraSyncSet, CaptureTargets},
+    cli::{CliOptions, RenderMode},
     lighting,
     model::{ModelAssetsLoaded, ModelBounds},
     normals::NormalsSyncSet,
@@ -35,91 +36,181 @@ pub struct CapturePlugin;
 impl Plugin for CapturePlugin {
     fn build(&self, app: &mut App) {
         let readiness = CaptureReadiness::default();
-        app.insert_resource(readiness.clone()).add_systems(
-            Update,
-            request_capture
-                .after(camera::frame_model)
-                .after(CameraSyncSet)
-                .after(lighting::fit_shadows)
-                .after(NormalsSyncSet)
-                .after(WorldYSyncSet)
-                .after(AlbedoSyncSet)
-                .after(ShadowSyncSet),
-        );
+        app.init_resource::<RenderMode>()
+            .init_resource::<PassGeneration>()
+            .init_resource::<CaptureState>()
+            .insert_resource(readiness.clone())
+            .add_systems(
+                Update,
+                (
+                    prepare_capture_pass
+                        .after(camera::frame_model)
+                        .before(CameraSyncSet)
+                        .before(NormalsSyncSet)
+                        .before(WorldYSyncSet)
+                        .before(AlbedoSyncSet)
+                        .before(ShadowSyncSet),
+                    request_capture
+                        .after(prepare_capture_pass)
+                        .after(CameraSyncSet)
+                        .after(lighting::fit_shadows)
+                        .after(NormalsSyncSet)
+                        .after(WorldYSyncSet)
+                        .after(AlbedoSyncSet)
+                        .after(ShadowSyncSet),
+                ),
+            );
 
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .insert_resource(readiness)
+                .init_resource::<ExtractedPassGeneration>()
+                .add_systems(ExtractSchedule, extract_pass_generation)
                 .add_systems(Render, check_pipelines_ready.in_set(RenderSystems::Cleanup));
         }
     }
 }
 
-/// Shared readiness flags between the main world and the render world.
+/// Monotonically increasing pass generation set by the main world when a pass
+/// is prepared, and extracted into the render world at `ExtractSchedule`.
+#[derive(Resource, Default)]
+struct PassGeneration(u64);
+
+#[derive(Resource, Default)]
+struct ExtractedPassGeneration(u64);
+
+/// Shared readiness counter between the main world and the render world.
 #[derive(Resource, Default, Clone)]
 struct CaptureReadiness {
-    /// Set by the main world once assets, bounds, camera framing, and lighting
-    /// are ready for extraction.
-    model_ready: Arc<AtomicBool>,
-    /// Set by the render world once all queued pipelines have finished compiling
-    /// after `model_ready` became true.
-    pipelines_ready: Arc<AtomicBool>,
+    /// Highest pass generation whose render pipelines have all finished
+    /// compiling in the render world.
+    ready_gen: Arc<AtomicU64>,
 }
 
-fn check_pipelines_ready(pipeline_cache: Res<PipelineCache>, readiness: Res<CaptureReadiness>) {
-    if readiness.model_ready.load(Ordering::Acquire)
-        && pipeline_cache.waiting_pipelines().next().is_none()
-    {
-        readiness.pipelines_ready.store(true, Ordering::Release);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum CapturePhase {
+    #[default]
+    NeedsPrepare,
+    WaitingForPipelines {
+        generation: u64,
+    },
+    WaitingForScreenshot,
+}
+
+#[derive(Resource, Default)]
+struct CaptureState {
+    index: usize,
+    phase: CapturePhase,
+}
+
+fn extract_pass_generation(
+    main_gen: Extract<Res<PassGeneration>>,
+    mut extracted: ResMut<ExtractedPassGeneration>,
+) {
+    extracted.0 = main_gen.0;
+}
+
+fn check_pipelines_ready(
+    extracted: Res<ExtractedPassGeneration>,
+    pipeline_cache: Res<PipelineCache>,
+    readiness: Res<CaptureReadiness>,
+) {
+    if extracted.0 > 0 && pipeline_cache.waiting_pipelines().next().is_none() {
+        readiness.ready_gen.store(extracted.0, Ordering::Release);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_capture_pass(
+    options: Res<CliOptions>,
+    targets: Option<Res<CaptureTargets>>,
+    bounds: Option<Res<ModelBounds>>,
+    assets_loaded: Option<Res<ModelAssetsLoaded>>,
+    mut render_mode: ResMut<RenderMode>,
+    mut pass_gen: ResMut<PassGeneration>,
+    mut state: ResMut<CaptureState>,
+    camera: Option<Single<(&mut Transform, &mut Projection, &mut Camera, &mut RenderTarget), With<Camera3d>>>,
+) {
+    if state.phase != CapturePhase::NeedsPrepare {
+        return;
+    }
+    let Some(pass) = options.passes.get(state.index) else {
+        return;
+    };
+    let (Some(targets), Some(bounds), Some(_)) = (targets, bounds, assets_loaded) else {
+        return;
+    };
+
+    *render_mode = pass.mode;
+    if let Some(mut camera) = camera {
+        let (ref mut transform, ref mut projection, ref mut cam, ref mut render_target) = *camera;
+        camera::frame_camera_for_rotation(
+            &bounds,
+            transform,
+            projection,
+            pass.view.camera_rotation(),
+            options.size,
+            options.scale,
+        );
+        cam.clear_color = ClearColorConfig::Custom(camera::clear_color_for_mode(pass.mode));
+        if let Some(target) = targets.for_mode(pass.mode) {
+            **render_target = RenderTarget::Image(target.into());
+        }
+    }
+
+    pass_gen.0 += 1;
+    state.phase = CapturePhase::WaitingForPipelines {
+        generation: pass_gen.0,
+    };
 }
 
 fn request_capture(
     mut commands: Commands,
     options: Res<CliOptions>,
-    target: Option<Res<CaptureTarget>>,
-    bounds: Option<Res<ModelBounds>>,
-    assets_loaded: Option<Res<ModelAssetsLoaded>>,
+    targets: Option<Res<CaptureTargets>>,
     readiness: Res<CaptureReadiness>,
-    mut requested: Local<bool>,
+    mut state: ResMut<CaptureState>,
 ) {
-    if *requested
-        || options.output.is_none()
-        || target.is_none()
-        || bounds.is_none()
-        || assets_loaded.is_none()
-    {
+    let CapturePhase::WaitingForPipelines { generation } = state.phase else {
+        return;
+    };
+    if readiness.ready_gen.load(Ordering::Acquire) < generation {
         return;
     }
-
-    // Signal the render world that the framed model and all its asset
-    // dependencies are ready to be extracted.
-    readiness.model_ready.store(true, Ordering::Release);
-
-    // Wait until the render world confirms all pipelines for the extracted
-    // scene have finished compiling.
-    if !readiness.pipelines_ready.load(Ordering::Acquire) {
+    let Some(pass) = options.passes.get(state.index).cloned() else {
         return;
-    }
-    *requested = true;
+    };
+    let Some(target) = targets.and_then(|targets| targets.for_mode(pass.mode)) else {
+        return;
+    };
 
-    let path = options.output.clone().expect("checked above");
-    let grayscale_16 = options.mode == crate::cli::RenderMode::WorldY;
+    state.phase = CapturePhase::WaitingForScreenshot;
+    let total_passes = options.passes.len();
+    let pass_index = state.index;
+    let grayscale_16 = pass.mode == RenderMode::WorldY;
     commands
-        .spawn(Screenshot::image(target.expect("checked above").0.clone()))
+        .spawn(Screenshot::image(target))
         .observe(
-            move |event: On<ScreenshotCaptured>, mut exit: MessageWriter<AppExit>| match save_png(
-                &event.image,
-                &path,
-                grayscale_16,
-            ) {
-                Ok(()) => {
-                    info!("Saved render to {}", path.display());
-                    exit.write(AppExit::Success);
-                }
-                Err(err) => {
-                    eprintln!("error: cannot save render to {}: {err}", path.display());
-                    exit.write(AppExit::error());
+            move |event: On<ScreenshotCaptured>,
+                  mut state: ResMut<CaptureState>,
+                  mut exit: MessageWriter<AppExit>| {
+                match save_png(&event.image, &pass.output, grayscale_16) {
+                    Ok(()) => {
+                        info!("Saved render to {}", pass.output.display());
+                        if pass_index + 1 < total_passes {
+                            state.index = pass_index + 1;
+                            state.phase = CapturePhase::NeedsPrepare;
+                        } else {
+                            exit.write(AppExit::Success);
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "error: cannot save render to {}: {err}",
+                            pass.output.display()
+                        );
+                        exit.write(AppExit::error());
+                    }
                 }
             },
         );
@@ -139,6 +230,9 @@ fn save_png(
     } else {
         image.clone().try_into_dynamic()?
     };
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        fs::create_dir_all(parent)?;
+    }
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     if let Err(err) = dynamic.write_to(&mut file, image::ImageFormat::Png) {
         drop(file);
@@ -328,7 +422,7 @@ mod tests {
     fn capture_waits_for_assets_bounds_and_pipelines() {
         use std::path::PathBuf;
 
-        use crate::cli::{ModelPath, RenderSize, ViewAngle, ViewControl};
+        use crate::cli::{ModelPath, RenderPass, RenderSize, ViewAngle, ViewControl};
 
         let mut app = App::new();
         app.add_plugins((MinimalPlugins, AssetPlugin::default()))
@@ -343,10 +437,15 @@ mod tests {
                 view: ViewAngle::default(),
                 light: None,
                 view_control: ViewControl::default(),
-                mode: crate::cli::RenderMode::default(),
+                mode: RenderMode::default(),
                 ortho: false,
                 scale: None,
                 msaa: None,
+                passes: vec![RenderPass {
+                    view: ViewAngle::default(),
+                    mode: RenderMode::Lit,
+                    output: PathBuf::from("out.png"),
+                }],
             })
             .add_plugins(CapturePlugin);
 
@@ -359,13 +458,16 @@ mod tests {
                 TextureFormat::Rgba8UnormSrgb,
                 None,
             ));
-        app.insert_resource(CaptureTarget(target));
+        app.insert_resource(CaptureTargets {
+            rgba8: Some(target),
+            rgba16f: None,
+        });
 
         let mut screenshots = app.world_mut().query::<&Screenshot>();
 
         // Without ModelBounds and ModelAssetsLoaded, nothing is signalled or spawned.
         app.update();
-        assert!(!app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
+        assert_eq!(app.world().resource::<PassGeneration>().0, 0);
         assert_eq!(screenshots.iter(app.world()).count(), 0);
 
         // With ModelBounds alone, still waits for ModelAssetsLoaded.
@@ -374,20 +476,20 @@ mod tests {
             radius: 1.0,
         });
         app.update();
-        assert!(!app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
+        assert_eq!(app.world().resource::<PassGeneration>().0, 0);
         assert_eq!(screenshots.iter(app.world()).count(), 0);
 
-        // Once ModelAssetsLoaded is also present, model_ready is set, but still waits for pipelines.
+        // Once ModelAssetsLoaded is also present, PassGeneration advances, but still waits for pipelines.
         app.insert_resource(ModelAssetsLoaded);
         app.update();
-        assert!(app.world().resource::<CaptureReadiness>().model_ready.load(Ordering::Acquire));
+        assert_eq!(app.world().resource::<PassGeneration>().0, 1);
         assert_eq!(screenshots.iter(app.world()).count(), 0);
 
-        // Once pipelines_ready is set, a single Screenshot entity is spawned.
+        // Once ready_gen catches up, a single Screenshot entity is spawned.
         app.world()
             .resource::<CaptureReadiness>()
-            .pipelines_ready
-            .store(true, Ordering::Release);
+            .ready_gen
+            .store(1, Ordering::Release);
         app.update();
         assert_eq!(screenshots.iter(app.world()).count(), 1);
 

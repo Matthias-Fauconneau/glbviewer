@@ -104,6 +104,7 @@ mod tests {
             ortho: false,
             scale: None,
             msaa: None,
+            passes: Vec::new(),
         })
         .add_plugins(TransformPlugin)
         .add_systems(Startup, spawn_sun);
