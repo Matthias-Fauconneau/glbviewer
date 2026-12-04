@@ -481,7 +481,20 @@ fn save_ktx2(
         RenderMode::Normals => "bc5",
         RenderMode::WorldY | RenderMode::Shadow => "bc4",
     });
-    let target_format = ctt::parse_format(format_str)?;
+    let target_format = {
+        use ctt::FormatExt as _;
+        match ctt::parse_format(format_str)? {
+            ctt::TargetFormat::Compressed { format: f, encoder } => {
+                ctt::TargetFormat::Compressed {
+                    format: f.with_color_space(color_space),
+                    encoder,
+                }
+            }
+            ctt::TargetFormat::Uncompressed(f) => {
+                ctt::TargetFormat::Uncompressed(f.with_color_space(color_space))
+            }
+        }
+    };
     let container = if ktx2_opts.zstd {
         ctt::Container::ktx2_zstd(0)
     } else {
