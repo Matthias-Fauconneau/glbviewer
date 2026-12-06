@@ -30,13 +30,15 @@ impl Default for RenderSize {
     }
 }
 
-/// Initial camera/view orientation, expressed as yaw and pitch angles in degrees.
+/// Initial camera/view orientation, expressed as yaw, pitch, and optional roll angles in degrees.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct ViewAngle {
     /// Horizontal orbit angle in degrees (`0` = front/+Z, `90` = right/+X, `-90` = left/-X, `180` = back/-Z).
     pub yaw_deg: f32,
     /// Vertical elevation angle in degrees (`0` = level, `90` = top/+Y, `-90` = bottom/-Y).
     pub pitch_deg: f32,
+    /// Camera roll angle around the viewing axis in degrees (`0` = level horizon).
+    pub roll_deg: f32,
 }
 
 impl ViewAngle {
@@ -44,6 +46,7 @@ impl ViewAngle {
     pub const ISOMETRIC: Self = Self {
         yaw_deg: 45.0,
         pitch_deg: 35.264_39,
+        roll_deg: 0.0,
     };
 
     /// Rotation applied to the orbiting camera around the origin so it views
@@ -51,6 +54,7 @@ impl ViewAngle {
     pub fn camera_rotation(self) -> Quat {
         Quat::from_rotation_y(self.yaw_deg.to_radians())
             * Quat::from_rotation_x(-self.pitch_deg.to_radians())
+            * Quat::from_rotation_z(self.roll_deg.to_radians())
     }
 }
 
@@ -278,7 +282,7 @@ struct CliArgs {
     )]
     resolution: Option<u32>,
 
-    /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH> in degrees.
+    /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH[,ROLL]> in degrees.
     #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_spec)]
     view: Vec<ViewSpec>,
 
@@ -531,6 +535,7 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
             ViewAngle {
                 yaw_deg: 0.0,
                 pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         )),
         "back" => Some((
@@ -538,6 +543,7 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
             ViewAngle {
                 yaw_deg: 180.0,
                 pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         )),
         "left" => Some((
@@ -545,6 +551,7 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
             ViewAngle {
                 yaw_deg: -90.0,
                 pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         )),
         "right" => Some((
@@ -552,6 +559,7 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
             ViewAngle {
                 yaw_deg: 90.0,
                 pitch_deg: 0.0,
+                roll_deg: 0.0,
             },
         )),
         "top" => Some((
@@ -559,6 +567,7 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
             ViewAngle {
                 yaw_deg: 0.0,
                 pitch_deg: 90.0,
+                roll_deg: 0.0,
             },
         )),
         "bottom" => Some((
@@ -566,13 +575,23 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
             ViewAngle {
                 yaw_deg: 0.0,
                 pitch_deg: -90.0,
+                roll_deg: 0.0,
             },
         )),
         "iso" | "isometric" => Some((lower, ViewAngle::ISOMETRIC)),
-        _ => parse_yaw_pitch(value).map(|(yaw_deg, pitch_deg)| {
+        _ => parse_yaw_pitch_roll(value).map(|(yaw_deg, pitch_deg, roll_deg)| {
+            let name = if roll_deg == 0.0 {
+                format!("{yaw_deg},{pitch_deg}")
+            } else {
+                format!("{yaw_deg},{pitch_deg},{roll_deg}")
+            };
             (
-                format!("{yaw_deg},{pitch_deg}"),
-                ViewAngle { yaw_deg, pitch_deg },
+                name,
+                ViewAngle {
+                    yaw_deg,
+                    pitch_deg,
+                    roll_deg,
+                },
             )
         }),
     };
@@ -590,6 +609,21 @@ fn parse_light(value: &str) -> Result<LightAngle, String> {
     parse_yaw_pitch(value)
         .map(|(yaw_deg, pitch_deg)| LightAngle { yaw_deg, pitch_deg })
         .ok_or_else(|| format!("invalid light angle '{value}', expected <YAW,PITCH>"))
+}
+
+fn parse_yaw_pitch_roll(value: &str) -> Option<(f32, f32, f32)> {
+    let mut parts = value.split(',');
+    let yaw_deg: f32 = parts.next()?.trim().parse().ok()?;
+    let pitch_deg: f32 = parts.next()?.trim().parse().ok()?;
+    let roll_deg: f32 = match parts.next() {
+        Some(roll) => roll.trim().parse().ok()?,
+        None => 0.0,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    (yaw_deg.is_finite() && pitch_deg.is_finite() && roll_deg.is_finite())
+        .then_some((yaw_deg, pitch_deg, roll_deg))
 }
 
 fn parse_yaw_pitch(value: &str) -> Option<(f32, f32)> {
@@ -962,12 +996,13 @@ mod tests {
             top.view,
             ViewAngle {
                 yaw_deg: 0.0,
-                pitch_deg: 90.0
+                pitch_deg: 90.0,
+                roll_deg: 0.0,
             }
         );
 
         let custom = parse([
-            model,
+            model.clone(),
             OsString::from("--view"),
             OsString::from("-45, 30.5"),
         ])
@@ -976,7 +1011,23 @@ mod tests {
             custom.view,
             ViewAngle {
                 yaw_deg: -45.0,
-                pitch_deg: 30.5
+                pitch_deg: 30.5,
+                roll_deg: 0.0,
+            }
+        );
+
+        let rolled = parse([
+            model,
+            OsString::from("--view"),
+            OsString::from("25, 10, -35"),
+        ])
+        .unwrap();
+        assert_eq!(
+            rolled.view,
+            ViewAngle {
+                yaw_deg: 25.0,
+                pitch_deg: 10.0,
+                roll_deg: -35.0,
             }
         );
     }
@@ -998,7 +1049,7 @@ mod tests {
     #[test]
     fn rejects_invalid_or_duplicate_view_options() {
         let model = valid_model().into_os_string();
-        for bad in ["unknown", "45", "45,NaN", "inf,10", "1,2,3"] {
+        for bad in ["unknown", "45", "45,NaN", "inf,10", "1,2,3,4"] {
             assert!(
                 parse([
                     OsString::from("--view"),

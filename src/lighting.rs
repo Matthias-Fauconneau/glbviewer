@@ -88,6 +88,7 @@ mod tests {
         let view = ViewAngle {
             yaw_deg: 180.0,
             pitch_deg: 0.0,
+            roll_deg: 0.0,
         };
         let light = LightAngle {
             yaw_deg: 0.0,
