@@ -33,7 +33,11 @@ Run `glbviewer --help` for the full list of options and rendering modes.
 Saved renders have a transparent background and never overwrite existing files.
 They are fitted tightly to the model (the projected model fills the requested
 size, 512x384 by default) and trimmed of empty transparent borders, so the
-saved image is usually smaller than `--size` on at least one axis.
+saved image is usually smaller than `--size` on at least one axis. Fully
+transparent pixels stay transparent, but their hidden RGB values are set to
+a colour chosen per render to contrast with the model (weighted towards its
+silhouette edge; magenta on ties), so the background also reads clearly in
+tools that drop the alpha channel.
 A `.gltf` file can reference external `.bin` buffers and textures; these are
 resolved relative to the model's own directory.
 

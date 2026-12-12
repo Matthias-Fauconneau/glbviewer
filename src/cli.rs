@@ -249,7 +249,7 @@ impl std::error::Error for CliError {}
     name = "glbviewer",
     version,
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
-    after_long_help = "Saved renders have a transparent background, are fitted tightly to the model and trimmed of empty borders, and never overwrite existing files.\n\
+    after_long_help = "Saved renders have a transparent background whose hidden RGB values are set to a colour chosen per render to contrast with the model, are fitted tightly to the model and trimmed of empty borders, and never overwrite existing files.\n\
         With --output, --view, --light, and --mode may be repeated to render the Cartesian\n\
         product of all (view, light, mode) passes. Placeholders {view}, {light}, and {mode} in\n\
         --output are expanded per pass; if omitted with multiple passes,\n\

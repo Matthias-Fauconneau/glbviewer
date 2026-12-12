@@ -16,6 +16,18 @@ fn assert_tightly_fitted(width: u32, height: u32, requested_width: u32, requeste
     );
 }
 
+/// Count of the most frequent exact pixel value (the solid hidden RGB
+/// value of transparent pixels should be plentiful).
+fn most_common_pixel_count<T: Eq + std::hash::Hash + Copy>(
+    pixels: impl Iterator<Item = T>,
+) -> usize {
+    let mut counts = std::collections::HashMap::new();
+    for pixel in pixels {
+        *counts.entry(pixel).or_insert(0usize) += 1;
+    }
+    counts.values().copied().max().unwrap_or(0)
+}
+
 #[test]
 fn cube_example_has_a_complete_embedded_mesh_buffer() {
     use base64::Engine;
@@ -70,11 +82,22 @@ fn renders_the_example_cube_to_a_transparent_png() {
     let (width, height) = image.dimensions();
     assert_tightly_fitted(width, height, 320, 240);
     let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
-    let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
     assert!(visible_pixels > 100, "render contains no visible cube");
+    // Background stays transparent, but its hidden RGB value is one solid
+    // contrasting colour.
+    let transparent: Vec<_> = image
+        .pixels()
+        .filter(|pixel| pixel.0[3] == 0)
+        .map(|pixel| pixel.0)
+        .collect();
     assert!(
-        transparent_pixels > 100,
+        transparent.len() > 100,
         "render background is not transparent"
+    );
+    let filled_pixels = most_common_pixel_count(transparent.into_iter());
+    assert!(
+        filled_pixels > 100,
+        "transparent pixels do not share a solid hidden RGB value"
     );
 
     std::fs::remove_file(output).unwrap();
@@ -128,10 +151,20 @@ fn renders_the_example_cube_normals_to_16bit_png() {
     assert!((len - 1.0).abs() < 0.01, "normal is not unit length: {len}");
     assert!(nx > 0.4 && nz > 0.5, "unexpected center normal: ({nx}, {ny}, {nz})");
 
-    let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
+    // Background stays transparent with one solid hidden RGB value.
+    let transparent: Vec<_> = image
+        .pixels()
+        .filter(|pixel| pixel.0[3] == 0)
+        .map(|pixel| pixel.0)
+        .collect();
     assert!(
-        transparent_pixels > 100,
+        transparent.len() > 100,
         "render background is not transparent"
+    );
+    let filled_pixels = most_common_pixel_count(transparent.into_iter());
+    assert!(
+        filled_pixels > 100,
+        "transparent pixels do not share a solid hidden RGB value"
     );
     // 1-sample rendering produces binary alpha (no MSAA edge blending).
     assert!(
@@ -226,11 +259,21 @@ fn renders_the_example_cube_albedo_to_transparent_png() {
     let (width, height) = image.dimensions();
     assert_tightly_fitted(width, height, 320, 240);
     let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
-    let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
     assert!(visible_pixels > 100, "render contains no visible cube");
+    // Background stays transparent with one solid hidden RGB value.
+    let transparent: Vec<_> = image
+        .pixels()
+        .filter(|pixel| pixel.0[3] == 0)
+        .map(|pixel| pixel.0)
+        .collect();
     assert!(
-        transparent_pixels > 100,
+        transparent.len() > 100,
         "render background is not transparent"
+    );
+    let filled_pixels = most_common_pixel_count(transparent.into_iter());
+    assert!(
+        filled_pixels > 100,
+        "transparent pixels do not share a solid hidden RGB value"
     );
     // 1-sample rendering produces binary alpha (no MSAA edge blending).
     assert!(
@@ -279,11 +322,21 @@ fn renders_the_example_cube_shadow_to_transparent_png() {
     let (width, height) = image.dimensions();
     assert_tightly_fitted(width, height, 320, 240);
     let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
-    let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
     assert!(visible_pixels > 100, "render contains no visible cube");
+    // Background stays transparent with one solid hidden RGB value.
+    let transparent: Vec<_> = image
+        .pixels()
+        .filter(|pixel| pixel.0[3] == 0)
+        .map(|pixel| pixel.0)
+        .collect();
     assert!(
-        transparent_pixels > 100,
+        transparent.len() > 100,
         "render background is not transparent"
+    );
+    let filled_pixels = most_common_pixel_count(transparent.into_iter());
+    assert!(
+        filled_pixels > 100,
+        "transparent pixels do not share a solid hidden RGB value"
     );
     // Visible pixels should be grayscale (R == G == B) and include lit (255) pixels.
     assert!(

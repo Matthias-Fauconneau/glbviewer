@@ -464,13 +464,204 @@ fn trim_image(image: &Image, meta: Option<RenderMetadata>) -> (Image, Option<Ren
     (cropped, meta)
 }
 
+/// Candidate colours for the hidden RGB value of fully transparent pixels,
+/// in priority order for ties (magenta first, as it contrasts with most
+/// natural colours and with grayscale data). Components are restricted to
+/// `0.0`, `0.5`, and `1.0`, which are exactly representable in both 8-bit
+/// and f16 storage.
+const FILL_CANDIDATES: [[f32; 3]; 14] = [
+    [1.0, 0.0, 1.0], // magenta
+    [0.0, 1.0, 1.0], // cyan
+    [1.0, 1.0, 0.0], // yellow
+    [0.0, 1.0, 0.0], // green
+    [0.0, 0.0, 1.0], // blue
+    [1.0, 0.0, 0.0], // red
+    [1.0, 0.5, 0.0], // orange
+    [0.5, 0.0, 1.0], // violet
+    [0.0, 1.0, 0.5], // spring green
+    [1.0, 0.0, 0.5], // rose
+    [0.0, 0.5, 1.0], // azure
+    [0.5, 1.0, 0.0], // chartreuse
+    [1.0, 1.0, 1.0], // white
+    [0.0, 0.0, 0.0], // black
+];
+
+/// Weight of silhouette-edge pixels relative to all visible pixels when
+/// choosing a fill colour. The background is only ever adjacent to edge
+/// pixels, so they dominate the choice; the remaining weight keeps the fill
+/// away from the model's dominant interior colours.
+const FILL_EDGE_WEIGHT: f32 = 0.7;
+
+/// Sets the hidden RGB value of every fully transparent pixel (alpha
+/// exactly zero) to a colour chosen from [`FILL_CANDIDATES`] to contrast
+/// with this render's visible pixels, weighted towards the silhouette
+/// edge. Alpha remains zero, so the pixels stay transparent for every
+/// consumer that honours it (trimming, alpha masks, compositing); only
+/// tools that drop the alpha channel — notably VLMs reading saved renders,
+/// where transparency otherwise reads as black or white and can merge with
+/// dark or light parts of the model — see the contrasting colour instead
+/// of the clear colour's near-black RGB. Applied after trimming and before
+/// encoding, so PNG and KTX2 outputs are filled alike; the single-channel
+/// world-Y encoders still map transparent pixels to luma 0 as before,
+/// discarding the hidden value. Partially transparent pixels are left
+/// untouched. Unsupported formats and images without pixel data are left
+/// unchanged.
+fn fill_transparent_pixels(image: &mut Image) {
+    let (width, height) = (image.width(), image.height());
+    let is16 = image.texture_descriptor.format == TextureFormat::Rgba16Float;
+    let bytes_per_pixel = match image.texture_descriptor.format {
+        TextureFormat::Rgba16Float => 8,
+        TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm => 4,
+        _ => return,
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let pixel_count = (width as usize) * (height as usize);
+    // Normalised RGBA for a pixel index, clamped to [0, 1] per channel. For
+    // f16 storage this reuses the quantised conversion of the encoders, so
+    // "fully transparent" here matches what trimming and saving consider
+    // transparent.
+    let pixel_rgba = |data: &[u8], index: usize| -> [f32; 4] {
+        let start = index * bytes_per_pixel;
+        let pixel = &data[start..start + bytes_per_pixel];
+        if is16 {
+            [
+                f16_bytes_to_u16(&pixel[0..2]) as f32 / 65535.0,
+                f16_bytes_to_u16(&pixel[2..4]) as f32 / 65535.0,
+                f16_bytes_to_u16(&pixel[4..6]) as f32 / 65535.0,
+                f16_bytes_to_u16(&pixel[6..8]) as f32 / 65535.0,
+            ]
+        } else {
+            [
+                pixel[0] as f32 / 255.0,
+                pixel[1] as f32 / 255.0,
+                pixel[2] as f32 / 255.0,
+                pixel[3] as f32 / 255.0,
+            ]
+        }
+    };
+    let fill = {
+        let Some(data) = image.data.as_deref() else {
+            return;
+        };
+        if data.len() != pixel_count * bytes_per_pixel {
+            return;
+        }
+        let transparent: Vec<bool> = (0..pixel_count)
+            .map(|index| pixel_rgba(data, index)[3] == 0.0)
+            .collect();
+        let any_transparent = transparent.iter().any(|&is_transparent| is_transparent);
+        if !any_transparent {
+            return;
+        }
+        let is_edge = |x: u32, y: u32| -> bool {
+            let index = (y * width + x) as usize;
+            let w = width as usize;
+            (y > 0 && transparent[index - w])
+                || (y + 1 < height && transparent[index + w])
+                || (x > 0 && transparent[index - 1])
+                || (x + 1 < width && transparent[index + 1])
+        };
+        let mut dist_all = [0.0f32; FILL_CANDIDATES.len()];
+        let mut dist_edge = [0.0f32; FILL_CANDIDATES.len()];
+        let (mut visible, mut edge) = (0usize, 0usize);
+        for y in 0..height {
+            for x in 0..width {
+                let index = (y * width + x) as usize;
+                if transparent[index] {
+                    continue;
+                }
+                let [r, g, b, _] = pixel_rgba(data, index);
+                visible += 1;
+                let on_edge = is_edge(x, y);
+                if on_edge {
+                    edge += 1;
+                }
+                for (candidate_index, candidate) in FILL_CANDIDATES.iter().enumerate() {
+                    let distance = ((r - candidate[0]).powi(2)
+                        + (g - candidate[1]).powi(2)
+                        + (b - candidate[2]).powi(2))
+                    .sqrt();
+                    dist_all[candidate_index] += distance;
+                    if on_edge {
+                        dist_edge[candidate_index] += distance;
+                    }
+                }
+            }
+        }
+        if visible == 0 {
+            // Nothing to contrast with (e.g. an empty model): magenta.
+            FILL_CANDIDATES[0]
+        } else {
+            let mut best = FILL_CANDIDATES[0];
+            let mut best_score = f32::NEG_INFINITY;
+            for (candidate_index, candidate) in FILL_CANDIDATES.iter().enumerate() {
+                let mean_all = dist_all[candidate_index] / visible as f32;
+                let mean_edge = if edge > 0 {
+                    dist_edge[candidate_index] / edge as f32
+                } else {
+                    mean_all
+                };
+                let score = FILL_EDGE_WEIGHT * mean_edge + (1.0 - FILL_EDGE_WEIGHT) * mean_all;
+                // Strictly greater, with a tolerance absorbing pixel
+                // quantisation (1/255 steps in 8-bit data shift distances
+                // by ~0.005), so near-ties keep the earlier candidate.
+                if score > best_score + 0.01 {
+                    best_score = score;
+                    best = *candidate;
+                }
+            }
+            best
+        }
+    };
+    // Alpha stays zero: only the hidden RGB value changes.
+    let mut fill_pixel = [0u8; 8];
+    if is16 {
+        for (index, component) in fill.iter().chain([&0.0]).enumerate() {
+            fill_pixel[index * 2..index * 2 + 2]
+                .copy_from_slice(&fill_component_to_f16_bits(*component).to_le_bytes());
+        }
+    } else {
+        fill_pixel[0] = (fill[0] * 255.0).round() as u8;
+        fill_pixel[1] = (fill[1] * 255.0).round() as u8;
+        fill_pixel[2] = (fill[2] * 255.0).round() as u8;
+        fill_pixel[3] = 0;
+    }
+    let Some(data) = image.data.as_deref_mut() else {
+        return;
+    };
+    for pixel in data.chunks_exact_mut(bytes_per_pixel) {
+        let alpha_is_zero = if is16 {
+            f16_bytes_to_u16(&pixel[6..8]) == 0
+        } else {
+            pixel[3] == 0
+        };
+        if alpha_is_zero {
+            pixel.copy_from_slice(&fill_pixel[..bytes_per_pixel]);
+        }
+    }
+}
+
+/// Converts a [`FILL_CANDIDATES`] component to f16 bits. Only the exactly
+/// representable palette values are supported.
+fn fill_component_to_f16_bits(value: f32) -> u16 {
+    match value {
+        0.0 => 0x0000,
+        0.5 => 0x3800,
+        1.0 => 0x3C00,
+        _ => panic!("fill component {value} is not an exactly representable f16 value"),
+    }
+}
+
 fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
     let is_ktx2 = job
         .output
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
-    let (image, meta) = trim_image(&job.image, job.meta);
+    let (mut image, meta) = trim_image(&job.image, job.meta);
+    fill_transparent_pixels(&mut image);
     if is_ktx2 {
         save_ktx2(&image, &job.output, job.mode, &job.ktx2)?;
     } else {
@@ -896,6 +1087,125 @@ mod tests {
         let empty = Image::new_target_texture(3, 1, TextureFormat::Rgba16Float, None);
         let (cropped, _) = trim_image(&empty, None);
         assert_eq!((cropped.width(), cropped.height()), (3, 1));
+    }
+
+    #[test]
+    fn fill_contrasts_with_black_and_white_models() {
+        // Black model: white is the unique farthest candidate. Alpha stays 0.
+        let mut image = Image::new_target_texture(2, 1, TextureFormat::Rgba8UnormSrgb, None);
+        image
+            .data
+            .as_mut()
+            .unwrap()
+            .copy_from_slice(&[0, 0, 0, 255, 9, 9, 9, 0]);
+        fill_transparent_pixels(&mut image);
+        assert_eq!(image.data.as_deref(), Some(&[0, 0, 0, 255, 255, 255, 255, 0][..]));
+
+        // White model: black is the unique farthest candidate.
+        let mut image = Image::new_target_texture(2, 1, TextureFormat::Rgba8UnormSrgb, None);
+        image
+            .data
+            .as_mut()
+            .unwrap()
+            .copy_from_slice(&[255, 255, 255, 255, 9, 9, 9, 0]);
+        fill_transparent_pixels(&mut image);
+        assert_eq!(
+            image.data.as_deref(),
+            Some(&[255, 255, 255, 255, 0, 0, 0, 0][..])
+        );
+    }
+
+    #[test]
+    fn fill_weights_silhouette_edge_over_interior() {
+        // 5x2: transparent column, black edge column, magenta interior.
+        // By mean colour alone green (farthest from the magenta majority)
+        // would win, but the transparent pixels only abut the black edge,
+        // so the hidden value must contrast with black: white.
+        let mut image = Image::new_target_texture(5, 2, TextureFormat::Rgba8UnormSrgb, None);
+        let row: [[u8; 4]; 5] = [
+            [7, 7, 7, 0],
+            [0, 0, 0, 255],
+            [255, 0, 255, 255],
+            [255, 0, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        let data: Vec<u8> = row.repeat(2).into_iter().flatten().collect();
+        image.data.as_mut().unwrap().copy_from_slice(&data);
+        fill_transparent_pixels(&mut image);
+        let expected_row: [[u8; 4]; 5] = [
+            [255, 255, 255, 0],
+            [0, 0, 0, 255],
+            [255, 0, 255, 255],
+            [255, 0, 255, 255],
+            [255, 0, 255, 255],
+        ];
+        let expected: Vec<u8> = expected_row.repeat(2).into_iter().flatten().collect();
+        assert_eq!(image.data.as_deref(), Some(&expected[..]));
+    }
+
+    #[test]
+    fn fill_leaves_partial_alpha_and_opaque_images_untouched() {
+        // Partially transparent pixels are not fully transparent: untouched,
+        // while the fully transparent pixel gets a hidden value (white vs
+        // the black model) and stays transparent.
+        let mut image = Image::new_target_texture(3, 1, TextureFormat::Rgba8UnormSrgb, None);
+        image.data.as_mut().unwrap().copy_from_slice(&[
+            0, 0, 0, 255, // opaque black model
+            10, 20, 30, 128, // partial alpha: untouched
+            10, 20, 30, 0, // fully transparent: hidden value filled
+        ]);
+        fill_transparent_pixels(&mut image);
+        assert_eq!(
+            image.data.as_deref(),
+            Some(&[0, 0, 0, 255, 10, 20, 30, 128, 255, 255, 255, 0][..])
+        );
+
+        // No transparent pixels at all: unchanged.
+        let mut image = Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
+        image
+            .data
+            .as_mut()
+            .unwrap()
+            .copy_from_slice(&[10, 20, 30, 255]);
+        fill_transparent_pixels(&mut image);
+        assert_eq!(image.data.as_deref(), Some(&[10, 20, 30, 255][..]));
+    }
+
+    #[test]
+    fn fill_all_transparent_image_with_magenta() {
+        let mut image = Image::new_target_texture(1, 1, TextureFormat::Rgba8UnormSrgb, None);
+        fill_transparent_pixels(&mut image);
+        assert_eq!(image.data.as_deref(), Some(&[255, 0, 255, 0][..]));
+    }
+
+    #[test]
+    fn fill_tie_on_mid_gray_prefers_magenta_in_rgba16float() {
+        // Every candidate is equidistant from mid-gray, so the first
+        // candidate (magenta) wins. Also covers f16 writing; alpha stays 0.
+        for candidate in FILL_CANDIDATES {
+            for component in candidate {
+                assert!(
+                    matches!(component, 0.0 | 0.5 | 1.0),
+                    "palette component {component} not exactly representable in f16"
+                );
+            }
+        }
+        let gray = [0x3800u16, 0x3800, 0x3800, 0x3C00];
+        let transparent = [0x0000u16, 0x0000, 0x0000, 0x0000];
+        let bytes: Vec<u8> = [gray, transparent]
+            .into_iter()
+            .flatten()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let mut image = Image::new_target_texture(2, 1, TextureFormat::Rgba16Float, None);
+        image.data.as_mut().unwrap().copy_from_slice(&bytes);
+        fill_transparent_pixels(&mut image);
+        let expected: Vec<u8> = [gray, [0x3C00u16, 0x0000, 0x3C00, 0x0000]]
+            .into_iter()
+            .flatten()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(image.data.as_deref(), Some(&expected[..]));
     }
 
     #[test]
