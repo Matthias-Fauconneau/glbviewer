@@ -3,6 +3,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+/// A tightly fitted + trimmed render fits within the requested size, fills
+/// it on at least one axis, and has visible pixels on every edge.
+fn assert_tightly_fitted(width: u32, height: u32, requested_width: u32, requested_height: u32) {
+    assert!(
+        width <= requested_width && height <= requested_height,
+        "{width}x{height} exceeds requested {requested_width}x{requested_height}"
+    );
+    assert!(
+        width * 10 >= requested_width * 9 || height * 10 >= requested_height * 9,
+        "{width}x{height} does not tightly fill {requested_width}x{requested_height}"
+    );
+}
+
 #[test]
 fn cube_example_has_a_complete_embedded_mesh_buffer() {
     use base64::Engine;
@@ -54,7 +67,8 @@ fn renders_the_example_cube_to_a_transparent_png() {
     );
 
     let image = image::open(&output).unwrap().to_rgba8();
-    assert_eq!(image.dimensions(), (320, 240));
+    let (width, height) = image.dimensions();
+    assert_tightly_fitted(width, height, 320, 240);
     let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
     let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
     assert!(visible_pixels > 100, "render contains no visible cube");
@@ -101,10 +115,11 @@ fn renders_the_example_cube_normals_to_16bit_png() {
     let decoded = image::open(&output).unwrap();
     assert_eq!(decoded.color(), image::ColorType::Rgba16);
     let image = decoded.to_rgba16();
-    assert_eq!(image.dimensions(), (320, 240));
+    let (width, height) = image.dimensions();
+    assert_tightly_fitted(width, height, 320, 240);
 
     // Center pixel hits the cube's +Z face rotated by the node quaternion in examples/cube.gltf.
-    let center = image.get_pixel(160, 120).0;
+    let center = image.get_pixel(width / 2, height / 2).0;
     assert_eq!(center[3], 65535);
     let nx = (f32::from(center[0]) / 65535.0) * 2.0 - 1.0;
     let nz = (f32::from(center[1]) / 65535.0) * 2.0 - 1.0;
@@ -164,7 +179,8 @@ fn renders_the_example_cube_world_y_to_16bit_grayscale_png() {
     let decoded = image::open(&output).unwrap();
     assert_eq!(decoded.color(), image::ColorType::L16);
     let image = decoded.to_luma16();
-    assert_eq!(image.dimensions(), (320, 240));
+    let (width, height) = image.dimensions();
+    assert_tightly_fitted(width, height, 320, 240);
 
     let non_zero_pixels = image.pixels().filter(|pixel| pixel.0[0] > 0).count();
     let zero_pixels = image.pixels().filter(|pixel| pixel.0[0] == 0).count();
@@ -207,7 +223,8 @@ fn renders_the_example_cube_albedo_to_transparent_png() {
     );
 
     let image = image::open(&output).unwrap().to_rgba8();
-    assert_eq!(image.dimensions(), (320, 240));
+    let (width, height) = image.dimensions();
+    assert_tightly_fitted(width, height, 320, 240);
     let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
     let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
     assert!(visible_pixels > 100, "render contains no visible cube");
@@ -259,7 +276,8 @@ fn renders_the_example_cube_shadow_to_transparent_png() {
     );
 
     let image = image::open(&output).unwrap().to_rgba8();
-    assert_eq!(image.dimensions(), (320, 240));
+    let (width, height) = image.dimensions();
+    assert_tightly_fitted(width, height, 320, 240);
     let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
     let transparent_pixels = image.pixels().filter(|pixel| pixel.0[3] == 0).count();
     assert!(visible_pixels > 100, "render contains no visible cube");
@@ -333,8 +351,21 @@ fn renders_multiple_view_and_mode_passes() {
     assert_eq!(top_normals.color(), image::ColorType::Rgba16);
 
     // Front and top normals should differ at the center pixel (different faces visible).
-    let front_center = front_normals.to_rgba16().get_pixel(80, 60).0;
-    let top_center = top_normals.to_rgba16().get_pixel(80, 60).0;
+    let front_normals = front_normals.to_rgba16();
+    let top_normals = top_normals.to_rgba16();
+    assert_tightly_fitted(
+        front_normals.width(),
+        front_normals.height(),
+        160,
+        120,
+    );
+    assert_tightly_fitted(top_normals.width(), top_normals.height(), 160, 120);
+    let front_center = front_normals
+        .get_pixel(front_normals.width() / 2, front_normals.height() / 2)
+        .0;
+    let top_center = top_normals
+        .get_pixel(top_normals.width() / 2, top_normals.height() / 2)
+        .0;
     assert_ne!(front_center, top_center);
 
     std::fs::remove_dir_all(dir).unwrap();
@@ -380,12 +411,48 @@ fn renders_multiple_light_passes() {
     let front_lit = image::open(dir.join("0,0-lit.png")).unwrap().to_rgba8();
     let back_lit = image::open(dir.join("180,0-lit.png")).unwrap().to_rgba8();
     // Front light illuminates the front face brightly; back light puts it in shadow.
-    let front_center = front_lit.get_pixel(80, 60).0;
-    let back_center = back_lit.get_pixel(80, 60).0;
+    assert_tightly_fitted(front_lit.width(), front_lit.height(), 160, 120);
+    assert_tightly_fitted(back_lit.width(), back_lit.height(), 160, 120);
+    let front_center = front_lit.get_pixel(front_lit.width() / 2, front_lit.height() / 2).0;
+    let back_center = back_lit.get_pixel(back_lit.width() / 2, back_lit.height() / 2).0;
     assert!(
         front_center[0] > back_center[0],
         "expected front-lit pixel ({front_center:?}) brighter than back-lit ({back_center:?})"
     );
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Without `--size`, a headless render defaults to 512x384, fitted tightly
+/// to the model and trimmed of empty borders.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_at_default_size_tightly_fitted_and_trimmed() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let output = std::env::temp_dir().join(format!("glbviewer-cube-default-{}-{}.png", std::process::id(), now.as_nanos()));
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args(["--output", output.to_str().unwrap()])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let image = image::open(&output).unwrap().to_rgba8();
+    assert_tightly_fitted(image.width(), image.height(), 512, 384);
+    // Trimmed: every edge has a visible pixel.
+    let (width, height) = image.dimensions();
+    assert!((0..width).any(|x| image.get_pixel(x, 0).0[3] > 0), "top edge empty");
+    assert!((0..width).any(|x| image.get_pixel(x, height - 1).0[3] > 0), "bottom edge empty");
+    assert!((0..height).any(|y| image.get_pixel(0, y).0[3] > 0), "left edge empty");
+    assert!((0..height).any(|y| image.get_pixel(width - 1, y).0[3] > 0), "right edge empty");
+
+    std::fs::remove_file(output).unwrap();
 }

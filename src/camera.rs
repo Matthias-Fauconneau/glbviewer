@@ -325,6 +325,192 @@ pub fn frame_camera_for_rotation(
     }
 }
 
+/// Positions and scales a headless camera so the model's projected vertices
+/// tightly fill a render of `size` (leaving a 1px inset per side, which the
+/// post-render trim removes). Unlike [`frame_camera_for_rotation`], the fit
+/// uses the view-space bounding box of the actual points rather than a
+/// bounding sphere, so elongated or flat models fill the frame.
+///
+/// Returns `true` when the tight fit was applied. Falls back to
+/// [`frame_camera_for_rotation`] (returning `false`) when an explicit
+/// `--scale` disables auto-fit, when there are no usable points, or when the
+/// projection is neither perspective nor orthographic.
+pub fn frame_camera_tight_fit(
+    bounds: &ModelBounds,
+    points: &[Vec3],
+    transform: &mut Transform,
+    projection: &mut Projection,
+    rotation: Quat,
+    size: RenderSize,
+    scale: Option<f32>,
+) -> bool {
+    if scale.is_some()
+        || points.is_empty()
+        || size.width == 0
+        || size.height == 0
+        || !(matches!(*projection, Projection::Perspective(_) | Projection::Orthographic(_)))
+    {
+        frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+        return false;
+    }
+    if let Projection::Perspective(perspective) = &*projection
+        && !(perspective.fov > 0. && perspective.fov < std::f32::consts::PI)
+    {
+        frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+        return false;
+    }
+
+    let inv_rot = rotation.inverse();
+    let mut min = Vec3::splat(f32::INFINITY);
+    let mut max = Vec3::splat(f32::NEG_INFINITY);
+    for &point in points {
+        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+            continue;
+        }
+        let v = inv_rot * point;
+        min = min.min(v);
+        max = max.max(v);
+    }
+    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+    if !finite(min) || !finite(max) {
+        frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+        return false;
+    }
+    let fit = max - min;
+    let diagonal = fit.length();
+    if !(diagonal > 1e-6) {
+        frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+        return false;
+    }
+
+    // Reserve a 1px inset on each side so no vertex is clipped exactly on
+    // the image edge; trimming removes the resulting hairline border.
+    let inset_w = size.width.saturating_sub(2).max(1) as f32;
+    let inset_h = size.height.saturating_sub(2).max(1) as f32;
+    let aspect = size.width as f32 / size.height as f32;
+    let center = 0.5 * (min + max);
+
+    match projection {
+        Projection::Orthographic(orthographic) => {
+            let ppu_x = if fit.x > 1e-6 { inset_w / fit.x } else { f32::INFINITY };
+            let ppu_y = if fit.y > 1e-6 { inset_h / fit.y } else { f32::INFINITY };
+            let ppu = ppu_x.min(ppu_y);
+            if !ppu.is_finite() || ppu <= 0. {
+                frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+                return false;
+            }
+            let distance = fit_distance(bounds.radius, FOV, aspect);
+            let target_vz = (inv_rot * bounds.center).z;
+            let target = Vec3::new(center.x, center.y, target_vz);
+            *transform =
+                Transform::from_translation(rotation * target + rotation * Vec3::new(0., 0., distance)).with_rotation(rotation);
+            orthographic.scaling_mode = ScalingMode::Fixed {
+                width: size.width as f32 / ppu,
+                height: size.height as f32 / ppu,
+            };
+            orthographic.far = (distance + bounds.radius * 2.).max(1000.);
+        },
+        Projection::Perspective(perspective) => {
+            let tan_v = (perspective.fov / 2.).tan();
+            let tan_h = tan_v * aspect;
+            let limit_x = inset_w / size.width as f32;
+            let limit_y = inset_h / size.height as f32;
+            let mut target = center;
+            let mut fit_result = None;
+            // Recentring on the projected bounding box converges quickly;
+            // points at different depths project asymmetrically around the
+            // view-space centre.
+            for _ in 0..8 {
+                let Some(result) = perspective_tight_fit(points, inv_rot, target, tan_h, tan_v, limit_x, limit_y) else {
+                    frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+                    return false;
+                };
+                fit_result = Some(result);
+                let (distance, _, ndc_min, ndc_max) = result;
+                let offset = 0.5 * (ndc_min + ndc_max);
+                let shift = Vec2::new(offset.x * distance * tan_h, offset.y * distance * tan_v);
+                if shift.length() <= diagonal * 1e-4 {
+                    break;
+                }
+                target.x += shift.x;
+                target.y += shift.y;
+            }
+            if fit_result.is_none() {
+                frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+                return false;
+            }
+            // Recompute against the final (recentred) target.
+            let Some(result) = perspective_tight_fit(points, inv_rot, target, tan_h, tan_v, limit_x, limit_y) else {
+                frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+                return false;
+            };
+            let (mut distance, max_rz, _, _) = result;
+            if distance - max_rz <= diagonal * 0.01 {
+                distance = max_rz + diagonal * 0.01;
+            }
+            *transform =
+                Transform::from_translation(rotation * target + rotation * Vec3::new(0., 0., distance)).with_rotation(rotation);
+            // Keep the nearest tight geometry in front of the near plane.
+            let min_depth = distance - max_rz;
+            if perspective.near >= min_depth {
+                perspective.near = (min_depth * 0.25).max(diagonal * 1e-9);
+            }
+        },
+        _ => {
+            frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
+            return false;
+        },
+    }
+    true
+}
+
+/// Minimal camera distance, furthest view-space `z`, and projected NDC
+/// bounds for `points` seen from `target` looking along `-Z`.
+/// `distance` is measured from `target` along `+Z` in view space.
+fn perspective_tight_fit(
+    points: &[Vec3],
+    inv_rot: Quat,
+    target: Vec3,
+    tan_h: f32,
+    tan_v: f32,
+    limit_x: f32,
+    limit_y: f32,
+) -> Option<(f32, f32, Vec2, Vec2)> {
+    let mut distance = f32::NEG_INFINITY;
+    let mut max_rz = f32::NEG_INFINITY;
+    for &point in points {
+        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+            continue;
+        }
+        let r = inv_rot * point - target;
+        max_rz = max_rz.max(r.z);
+        let needed = r.z + (r.x.abs() / (limit_x * tan_h)).max(r.y.abs() / (limit_y * tan_v));
+        distance = distance.max(needed);
+    }
+    if !distance.is_finite() || !max_rz.is_finite() {
+        return None;
+    }
+    let mut ndc_min = Vec2::splat(f32::INFINITY);
+    let mut ndc_max = Vec2::splat(f32::NEG_INFINITY);
+    for &point in points {
+        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+            continue;
+        }
+        let r = inv_rot * point - target;
+        let depth = distance - r.z;
+        if depth <= 0. {
+            return None;
+        }
+        let ndc = Vec2::new(r.x / (depth * tan_h), r.y / (depth * tan_v));
+        ndc_min = ndc_min.min(ndc);
+        ndc_max = ndc_max.max(ndc);
+    }
+    if !(ndc_min.x.is_finite() && ndc_min.y.is_finite()) || !(ndc_max.x.is_finite() && ndc_max.y.is_finite()) {
+        return None;
+    }
+    Some((distance, max_rz, ndc_min, ndc_max))
+}
+
 /// Fitted orthographic view parameters for `--resolution`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrthoFit {
@@ -658,7 +844,9 @@ mod tests {
             distances.push(transform.translation.z);
         }
         assert!((distances[0] - distances[1]).abs() < 1e-6);
-        let expected_distance = fit_distance(3.0, FOV, 16.0 / 9.0);
+        let default = RenderSize::default();
+        let expected_distance =
+            fit_distance(3.0, FOV, default.width as f32 / default.height as f32);
         assert!((distances[0] - expected_distance).abs() < 1e-4);
     }
 
@@ -751,6 +939,134 @@ mod tests {
         app.update();
         let mut query = app.world_mut().query_filtered::<&Msaa, With<Camera3d>>();
         assert_eq!(*query.single(app.world()).unwrap(), Msaa::Sample8);
+    }
+
+    fn box_points(min: Vec3, max: Vec3) -> Vec<Vec3> {
+        (0..8)
+            .map(|i| {
+                Vec3::new(
+                    if i & 1 == 0 { min.x } else { max.x },
+                    if i & 2 == 0 { min.y } else { max.y },
+                    if i & 4 == 0 { min.z } else { max.z },
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn perspective_tight_fit_fills_frame_on_limiting_axis_and_centres() {
+        // 4 wide (x), 2 tall (y), 1 deep (z), offset from the origin and
+        // with closer (+z) corners, which project asymmetrically.
+        let points = box_points(Vec3::new(-1., -2., -2.), Vec3::new(3., 0., 2.));
+        let bounds = ModelBounds {
+            center: Vec3::new(1., -1., 0.),
+            radius: 3.,
+        };
+        let size = RenderSize { width: 512, height: 384 };
+        let mut transform = Transform::IDENTITY;
+        let mut projection = Projection::Perspective(PerspectiveProjection { fov: FOV, ..default() });
+        assert!(frame_camera_tight_fit(
+            &bounds,
+            &points,
+            &mut transform,
+            &mut projection,
+            Quat::IDENTITY,
+            size,
+            None,
+        ));
+
+        let cam = transform.translation;
+        let tan_v = (FOV / 2.).tan();
+        let tan_h = tan_v * size.width as f32 / size.height as f32;
+        let mut ndc_min = Vec2::splat(f32::INFINITY);
+        let mut ndc_max = Vec2::splat(f32::NEG_INFINITY);
+        for p in &points {
+            let depth = cam.z - p.z;
+            assert!(depth > 0., "point behind camera");
+            let ndc = Vec2::new((p.x - cam.x) / (depth * tan_h), (p.y - cam.y) / (depth * tan_v));
+            ndc_min = ndc_min.min(ndc);
+            ndc_max = ndc_max.max(ndc);
+        }
+        // Inside the frame (with the 1px inset) ...
+        assert!(ndc_min.x >= -1. && ndc_max.x <= 1., "{ndc_min}..{ndc_max}");
+        assert!(ndc_min.y >= -1. && ndc_max.y <= 1., "{ndc_min}..{ndc_max}");
+        // ... touching on at least one axis (within the inset) ...
+        let extent = ndc_max - ndc_min;
+        assert!(extent.x > 1.98 || extent.y > 1.98, "extent {extent} does not fill the frame");
+        // ... and centred.
+        let centre = 0.5 * (ndc_min + ndc_max);
+        assert!(centre.abs().max_element() < 0.02, "off-centre by {centre}");
+    }
+
+    #[test]
+    fn ortho_tight_fit_fills_frame_on_limiting_axis_and_centres() {
+        let points = box_points(Vec3::new(-2., -1., -0.5), Vec3::new(2., 1., 0.5));
+        let bounds = ModelBounds {
+            center: Vec3::ZERO,
+            radius: 2.5,
+        };
+        let size = RenderSize { width: 400, height: 400 };
+        let mut transform = Transform::IDENTITY;
+        let mut projection = Projection::Orthographic(OrthographicProjection::default_3d());
+        assert!(frame_camera_tight_fit(
+            &bounds,
+            &points,
+            &mut transform,
+            &mut projection,
+            Quat::IDENTITY,
+            size,
+            None,
+        ));
+        let Projection::Orthographic(ortho) = projection else {
+            panic!("camera is not orthographic");
+        };
+        let ScalingMode::Fixed { width, height } = ortho.scaling_mode else {
+            panic!("expected fixed scaling, got {:?}", ortho.scaling_mode);
+        };
+        // Square canvas, 4x2 box: width is limiting, so the visible width
+        // is the box width plus the 1px inset on each side, and the
+        // visible height follows the canvas aspect (1:1).
+        assert!((width - 4. * 400. / 398.).abs() < 1e-3, "width {width}");
+        assert!((width - height).abs() < 1e-4, "width {width} height {height}");
+        // Centre of the view sits on the box centre (the origin here).
+        assert!(transform.translation.x.abs() < 1e-4);
+        assert!(transform.translation.y.abs() < 1e-4);
+    }
+
+    #[test]
+    fn tight_fit_falls_back_when_scale_disables_autofit() {
+        let points = box_points(Vec3::new(-1., -1., -1.), Vec3::ONE);
+        let bounds = ModelBounds {
+            center: Vec3::ZERO,
+            radius: 1.,
+        };
+        let size = RenderSize { width: 512, height: 384 };
+        let (mut tight_transform, mut tight_projection) = (
+            Transform::IDENTITY,
+            Projection::Perspective(PerspectiveProjection { fov: FOV, ..default() }),
+        );
+        assert!(!frame_camera_tight_fit(
+            &bounds,
+            &points,
+            &mut tight_transform,
+            &mut tight_projection,
+            Quat::IDENTITY,
+            size,
+            Some(1. / 6.),
+        ));
+        let (mut sphere_transform, mut sphere_projection) = (
+            Transform::IDENTITY,
+            Projection::Perspective(PerspectiveProjection { fov: FOV, ..default() }),
+        );
+        frame_camera_for_rotation(
+            &bounds,
+            &mut sphere_transform,
+            &mut sphere_projection,
+            Quat::IDENTITY,
+            size,
+            Some(1. / 6.),
+        );
+        assert_eq!(tight_transform.translation, sphere_transform.translation);
     }
 
     #[test]

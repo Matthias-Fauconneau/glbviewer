@@ -24,8 +24,8 @@ pub struct RenderSize {
 impl Default for RenderSize {
     fn default() -> Self {
         Self {
-            width: 1920,
-            height: 1080,
+            width: 512,
+            height: 384,
         }
     }
 }
@@ -249,7 +249,7 @@ impl std::error::Error for CliError {}
     name = "glbviewer",
     version,
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
-    after_long_help = "Saved renders have a transparent background and never overwrite existing files.\n\
+    after_long_help = "Saved renders have a transparent background, are fitted tightly to the model and trimmed of empty borders, and never overwrite existing files.\n\
         With --output, --view, --light, and --mode may be repeated to render the Cartesian\n\
         product of all (view, light, mode) passes. Placeholders {view}, {light}, and {mode} in\n\
         --output are expanded per pass; if omitted with multiple passes,\n\
@@ -267,7 +267,7 @@ struct CliArgs {
     #[arg(long, value_name = "FILE.PNG|FILE.KTX2", value_parser = parse_output_path)]
     output: Option<PathBuf>,
 
-    /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; supports math expressions [default: 1920x1080].
+    /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; the model is fitted tightly to this size and empty borders are trimmed, so saved images may be smaller; supports math expressions [default: 512x384].
     #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
     size: Option<RenderSize>,
 
@@ -282,11 +282,11 @@ struct CliArgs {
     )]
     resolution: Option<u32>,
 
-    /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH[,ROLL]> in degrees.
+    /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH[,ROLL]> in degrees [default: front].
     #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_spec)]
     view: Vec<ViewSpec>,
 
-    /// Directional sun angle (repeatable with --output) as <YAW,PITCH> in degrees in scene space.
+    /// Directional sun angle (repeatable with --output) as <YAW,PITCH> in degrees in scene space [default: angled overhead from (2, 4, 3)].
     #[arg(long = "light", value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
     light: Vec<LightAngle>,
 
@@ -294,7 +294,7 @@ struct CliArgs {
     #[arg(long, value_enum, ignore_case = true, default_value_t = ViewControl::Turntable)]
     view_control: ViewControl,
 
-    /// Rendering/visualization mode (repeatable with --output).
+    /// Rendering/visualization mode (repeatable with --output) [default: lit].
     #[arg(long = "mode", value_enum, ignore_case = true)]
     mode: Vec<RenderMode>,
 
@@ -310,7 +310,7 @@ struct CliArgs {
     #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa)]
     msaa: Option<Msaa>,
 
-    /// Target compressed format for .ktx2 output (e.g. intel_bc7, bc5, bc4); defaults per --mode.
+    /// Target compressed format for .ktx2 output (e.g. intel_bc7, bc5, bc4) [default: intel_bc7 for lit/albedo/uv-grid, bc5 for normals, bc4 for world-y/shadow].
     #[arg(long, value_name = "FORMAT", requires = "output", value_parser = parse_ktx2_format)]
     ktx2_format: Option<String>,
 
@@ -322,11 +322,11 @@ struct CliArgs {
     #[arg(long, requires = "output")]
     mipmap: bool,
 
-    /// Restrict .ktx2 mipmap generation to specific --mode values (repeatable); implies --mipmap.
+    /// Restrict .ktx2 mipmap generation to specific --mode values (repeatable); implies --mipmap [default: all modes].
     #[arg(long = "mipmap-mode", value_enum, ignore_case = true, requires = "output")]
     mipmap_mode: Vec<RenderMode>,
 
-    /// Number of mip levels (including base) for .ktx2 output; implies --mipmap.
+    /// Number of mip levels (including base) for .ktx2 output; implies --mipmap [default: full mip chain down to 1x1].
     #[arg(long, value_name = "COUNT", requires = "output", value_parser = parse_mipmap_count)]
     mipmap_count: Option<usize>,
 
@@ -648,7 +648,7 @@ fn parse_size(value: &str) -> Result<RenderSize, String> {
 }
 
 fn parse_size_dimension(value: &str) -> Option<u32> {
-    let parsed = meval::eval_str(value).ok()?;
+    let parsed = fasteval::ez_eval(value, &mut fasteval::EmptyNamespace).ok()?;
     (parsed.is_finite()
         && parsed >= 1.0
         && parsed <= u32::MAX as f64
@@ -661,7 +661,7 @@ fn parse_resolution(value: &str) -> Result<u32, String> {
 }
 
 fn parse_scale(value: &str) -> Result<f32, String> {
-    let parsed = meval::eval_str(value).map_err(|_| format!("invalid scale '{value}'"))? as f32;
+    let parsed = fasteval::ez_eval(value, &mut fasteval::EmptyNamespace).map_err(|_| format!("invalid scale '{value}'"))? as f32;
     (parsed.is_finite() && parsed > 0.0)
         .then_some(parsed)
         .ok_or_else(|| format!("scale must be positive and finite: '{value}'"))
@@ -788,10 +788,16 @@ mod tests {
     }
 
     #[test]
-    fn defaults_to_full_hd_and_keeps_viewer_mode() {
+    fn defaults_to_512x384_and_keeps_viewer_mode() {
         let options = parse([valid_model().into_os_string()]).unwrap();
         assert_eq!(options.output, None);
-        assert_eq!(options.size, RenderSize::default());
+        assert_eq!(
+            options.size,
+            RenderSize {
+                width: 512,
+                height: 384
+            }
+        );
         assert_eq!(options.resolution, None);
         assert_eq!(options.view, ViewAngle::default());
         assert_eq!(options.light, None);

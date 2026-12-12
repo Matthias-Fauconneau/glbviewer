@@ -1,3 +1,6 @@
+[workspace]
+members = ["."]
+
 [package]
 name = "glbviewer"
 version = "0.1.0"
@@ -14,7 +17,7 @@ bevy = { version = "0.20", default-features = false, features = ["3d", "file_wat
 clap = { version = "4", features = ["derive"] }
 ctt = { version = "0.6.1", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
-meval = "0.2.0"
+fasteval= '*'
 percent-encoding = "2"
 serde_json = "1.0.154"
 

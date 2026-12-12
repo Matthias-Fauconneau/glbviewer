@@ -277,14 +277,29 @@ fn prepare_capture_pass(
                 center_offset_px: fit.center_offset_px,
             });
         } else {
-            camera::frame_camera_for_rotation(
-                &bounds,
-                transform,
-                projection,
-                pass.view.camera_rotation(),
-                options.size,
-                options.scale,
-            );
+            // Tight projected fit; falls back to the bounding-sphere fit
+            // when `--scale` is set or there are no usable points. Empty
+            // borders left by the silhouette are trimmed on save.
+            if let Some(pts) = points.as_ref() {
+                camera::frame_camera_tight_fit(
+                    &bounds,
+                    &pts.0,
+                    transform,
+                    projection,
+                    pass.view.camera_rotation(),
+                    options.size,
+                    options.scale,
+                );
+            } else {
+                camera::frame_camera_for_rotation(
+                    &bounds,
+                    transform,
+                    projection,
+                    pass.view.camera_rotation(),
+                    options.size,
+                    options.scale,
+                );
+            }
             if let Some(target) = targets.for_mode(pass.mode) {
                 **render_target = RenderTarget::Image(target.into());
             }
@@ -373,18 +388,95 @@ fn finish_capture_saves(
     exit.write(AppExit::Success);
 }
 
+/// Bounds `(x, y, width, height)` of the non-transparent pixels in a captured
+/// image, or `None` when it has no pixel data, an unsupported format, or no
+/// visible pixels. Detection uses alpha only, so e.g. a world-Y pixel of
+/// height zero (black but opaque) still counts as content.
+fn content_bounds(image: &Image) -> Option<(u32, u32, u32, u32)> {
+    let (width, height) = (image.width(), image.height());
+    let data = image.data.as_deref()?;
+    let is_opaque = |pixel: &[u8]| -> bool {
+        if image.texture_descriptor.format == TextureFormat::Rgba16Float {
+            pixel.len() == 8 && f16_bytes_to_u16(&pixel[6..8]) > 0
+        } else {
+            pixel.len() == 4 && pixel[3] > 0
+        }
+    };
+    let bytes_per_pixel = if image.texture_descriptor.format == TextureFormat::Rgba16Float {
+        8
+    } else {
+        4
+    };
+    if width == 0 || height == 0 || data.len() != (width as usize) * (height as usize) * bytes_per_pixel {
+        return None;
+    }
+    let (mut min_x, mut min_y) = (width, height);
+    let (mut max_x, mut max_y) = (0u32, 0u32);
+    let mut found = false;
+    for y in 0..height {
+        for x in 0..width {
+            let start = ((y * width + x) as usize) * bytes_per_pixel;
+            if is_opaque(&data[start..start + bytes_per_pixel]) {
+                found = true;
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    found.then(|| (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
+}
+
+/// Crops `image` to its [`content_bounds`], adjusting any `--resolution`
+/// metadata so it still describes the (smaller) image geometry. Images with
+/// no visible pixels, no data, or no empty border are returned unchanged.
+fn trim_image(image: &Image, meta: Option<RenderMetadata>) -> (Image, Option<RenderMetadata>) {
+    let Some((x, y, width, height)) = content_bounds(image) else {
+        return (image.clone(), meta);
+    };
+    if x == 0 && y == 0 && width == image.width() && height == image.height() {
+        return (image.clone(), meta);
+    }
+    let bytes_per_pixel = if image.texture_descriptor.format == TextureFormat::Rgba16Float {
+        8
+    } else {
+        4
+    };
+    let Some(data) = image.data.as_deref() else {
+        return (image.clone(), meta);
+    };
+    let mut cropped_data = Vec::with_capacity((width * height) as usize * bytes_per_pixel);
+    for row in y..y + height {
+        let start = ((row * image.width() + x) as usize) * bytes_per_pixel;
+        cropped_data.extend_from_slice(&data[start..start + (width as usize) * bytes_per_pixel]);
+    }
+    let mut cropped = Image::new_target_texture(width, height, image.texture_descriptor.format, None);
+    cropped.data = Some(cropped_data);
+    let meta = meta.map(|meta| {
+        let mut meta = meta;
+        meta.center_offset_px[0] += x as f32 + width as f32 / 2. - image.width() as f32 / 2.;
+        meta.center_offset_px[1] += y as f32 + height as f32 / 2. - image.height() as f32 / 2.;
+        meta.width = width;
+        meta.height = height;
+        meta
+    });
+    (cropped, meta)
+}
+
 fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
     let is_ktx2 = job
         .output
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
+    let (image, meta) = trim_image(&job.image, job.meta);
     if is_ktx2 {
-        save_ktx2(&job.image, &job.output, job.mode, &job.ktx2)?;
+        save_ktx2(&image, &job.output, job.mode, &job.ktx2)?;
     } else {
-        save_png(&job.image, &job.output, job.mode == RenderMode::WorldY)?;
+        save_png(&image, &job.output, job.mode == RenderMode::WorldY)?;
     }
-    if let Some(meta) = job.meta {
+    if let Some(meta) = meta {
         save_metadata(&meta, &job.output.with_extension("json"))?;
     }
     Ok(())
@@ -755,6 +847,55 @@ mod tests {
         assert_eq!(luma16.get_pixel(1, 0).0, [0]);
 
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn trim_crops_transparent_borders_and_adjusts_metadata() {
+        // 4x3 RGBA8, content (alpha > 0) only at (2, 1); the pixel at
+        // (0, 0) has colour but zero alpha and must not count as content.
+        let mut image = Image::new_target_texture(4, 3, TextureFormat::Rgba8UnormSrgb, None);
+        let data = image.data.as_mut().unwrap();
+        data[0..4].copy_from_slice(&[10, 20, 30, 0]);
+        let at = (1 * 4 + 2) * 4;
+        data[at..at + 4].copy_from_slice(&[200, 100, 50, 255]);
+
+        let meta = RenderMetadata {
+            width: 4,
+            height: 3,
+            base_resolution: 512,
+            center_offset_px: [0., 0.],
+        };
+        let (cropped, meta) = trim_image(&image, Some(meta));
+        assert_eq!((cropped.width(), cropped.height()), (1, 1));
+        assert_eq!(cropped.data.as_deref(), Some(&[200, 100, 50, 255][..]));
+        let meta = meta.unwrap();
+        assert_eq!((meta.width, meta.height), (1, 1));
+        // Centre moved from (2, 1.5) to (2.5, 1.5) in original pixel coords.
+        assert_eq!(meta.center_offset_px, [0.5, 0.]);
+    }
+
+    #[test]
+    fn trim_uses_alpha_for_rgba16float() {
+        // 3x1 Rgba16Float: transparent-but-nonblack, opaque black (a
+        // world-Y height of zero), transparent. Only the middle pixel is
+        // content, even though it converts to a zero luma.
+        let pixel = |rgb: u16, alpha: u16| [rgb, rgb, rgb, alpha];
+        let bytes: Vec<u8> = [pixel(0x3C00, 0x0000), pixel(0x0000, 0x3C00), pixel(0x0000, 0x0000)]
+            .into_iter()
+            .flat_map(|px| px.into_iter().flat_map(u16::to_le_bytes))
+            .collect();
+        let mut image = Image::new_target_texture(3, 1, TextureFormat::Rgba16Float, None);
+        image.data.as_mut().unwrap().copy_from_slice(&bytes);
+
+        let (cropped, _) = trim_image(&image, None);
+        assert_eq!((cropped.width(), cropped.height()), (1, 1));
+        let expected: Vec<u8> = pixel(0x0000, 0x3C00).into_iter().flat_map(u16::to_le_bytes).collect();
+        assert_eq!(cropped.data.as_deref(), Some(&expected[..]));
+
+        // A fully transparent image is left unchanged.
+        let empty = Image::new_target_texture(3, 1, TextureFormat::Rgba16Float, None);
+        let (cropped, _) = trim_image(&empty, None);
+        assert_eq!((cropped.width(), cropped.height()), (3, 1));
     }
 
     #[test]
