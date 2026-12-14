@@ -191,6 +191,8 @@ pub struct CliOptions {
     pub light: Option<LightAngle>,
     pub view_control: ViewControl,
     pub mode: RenderMode,
+    pub wireframe: bool,
+    pub sheet: bool,
     pub ortho: bool,
     pub scale: Option<f32>,
     pub msaa: Option<Msaa>,
@@ -298,6 +300,14 @@ struct CliArgs {
     #[arg(long = "mode", value_enum, ignore_case = true)]
     mode: Vec<RenderMode>,
 
+    /// Overlay a wireframe mesh over the model (press W in interactive mode to toggle).
+    #[arg(long)]
+    wireframe: bool,
+
+    /// Composite multiple --output passes into a single contact-sheet PNG instead of separate files.
+    #[arg(long, requires = "output")]
+    sheet: bool,
+
     /// Use an orthographic projection instead of perspective.
     #[arg(long)]
     ortho: bool,
@@ -391,6 +401,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         light: lights[0].angle,
         view_control: parsed.view_control,
         mode: modes[0],
+        wireframe: parsed.wireframe,
+        sheet: parsed.sheet,
         ortho: parsed.ortho,
         scale: parsed.scale,
         msaa: parsed.msaa,

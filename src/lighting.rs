@@ -106,6 +106,8 @@ mod tests {
             light: Some(light),
             view_control: ViewControl::default(),
             mode: crate::cli::RenderMode::default(),
+            wireframe: false,
+            sheet: false,
             ortho: false,
             scale: None,
             msaa: None,

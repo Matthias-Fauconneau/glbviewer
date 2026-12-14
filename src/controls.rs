@@ -4,6 +4,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use bevy::{
     input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel},
+    pbr::wireframe::WireframeConfig,
     prelude::*,
 };
 
@@ -37,6 +38,8 @@ impl Plugin for ControlsPlugin {
                     orbit_camera.after(toggle_view_control),
                     zoom_view.before(camera::apply_zoom),
                     toggle_render_mode,
+                    toggle_wireframe,
+                    close_on_escape,
                 ),
             );
     }
@@ -153,6 +156,25 @@ fn toggle_render_mode(keys: Res<ButtonInput<KeyCode>>, mode: Option<ResMut<Rende
         if keys.just_pressed(key) {
             mode.toggle(target);
         }
+    }
+}
+
+/// Pressing W toggles the global wireframe overlay.
+fn toggle_wireframe(
+    keys: Res<ButtonInput<KeyCode>>,
+    wireframe: Option<ResMut<WireframeConfig>>,
+) {
+    if keys.just_pressed(KeyCode::KeyW)
+        && let Some(mut wf) = wireframe
+    {
+        wf.global = !wf.global;
+    }
+}
+
+/// Pressing Esc closes the window.
+fn close_on_escape(keys: Res<ButtonInput<KeyCode>>, mut exit: MessageWriter<AppExit>) {
+    if keys.just_pressed(KeyCode::Escape) {
+        exit.write(AppExit::Success);
     }
 }
 
@@ -441,6 +463,8 @@ mod tests {
             light: None,
             view_control: ViewControl::default(),
             mode: RenderMode::default(),
+            wireframe: false,
+            sheet: false,
             ortho: true,
             scale: None,
             msaa: None,
@@ -481,5 +505,22 @@ mod tests {
         });
         app.update();
         assert!((ortho_scale(&mut app) - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn escape_closes_window() {
+        let mut app = app();
+        assert!(app.should_exit().is_none());
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::Escape,
+            logical_key: Key::Escape,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+        assert_eq!(app.should_exit(), Some(AppExit::Success));
     }
 }

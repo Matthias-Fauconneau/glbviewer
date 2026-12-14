@@ -18,6 +18,7 @@ mod world_y;
 use bevy::{
     app::ScheduleRunnerPlugin,
     asset::io::AssetSourceId,
+    pbr::wireframe::{WireframeConfig, WireframePlugin},
     prelude::*,
     render::{
         RenderPlugin,
@@ -49,6 +50,7 @@ fn main() -> AppExit {
             std::env::set_var("XDG_RUNTIME_DIR", std::env::temp_dir());
         }
     }
+    let wireframe_enabled = options.wireframe;
     let model_dir = options.model.dir.clone();
     let model_file = options.model.file.clone();
     let mut app = App::new();
@@ -97,6 +99,12 @@ fn main() -> AppExit {
             ..default()
         }));
     }
+    app.add_plugins(WireframePlugin::default())
+        .insert_resource(WireframeConfig {
+            global: wireframe_enabled,
+            default_color: Color::srgba(0.0, 0.0, 0.0, 0.55).into(),
+            ..default()
+        });
 
     app.add_plugins((
         model::ModelPlugin { file: model_file },

@@ -109,6 +109,7 @@ struct SaveJob {
     mode: RenderMode,
     ktx2: Ktx2Options,
     meta: Option<RenderMetadata>,
+    skip_trim: bool,
 }
 
 #[derive(Resource)]
@@ -200,6 +201,7 @@ struct CaptureState {
     index: usize,
     phase: CapturePhase,
     current_meta: Option<RenderMetadata>,
+    sheet_images: Vec<Image>,
 }
 
 fn extract_pass_generation(
@@ -342,24 +344,50 @@ fn request_capture(
     let pass_index = state.index;
     let current_meta = state.current_meta;
     let ktx2 = options.ktx2.clone();
+    let is_sheet = options.sheet;
+    let sheet_output = options.output.clone();
     commands
         .spawn(Screenshot::image(target))
         .observe(
             move |event: On<ScreenshotCaptured>,
                   mut state: ResMut<CaptureState>,
                   pool: Res<SavePool>| {
-                pool.submit(SaveJob {
-                    image: event.image.clone(),
-                    output: pass.output.clone(),
-                    mode: pass.mode,
-                    ktx2: ktx2.clone(),
-                    meta: current_meta,
-                });
-                if pass_index + 1 < total_passes {
-                    state.index = pass_index + 1;
-                    state.phase = CapturePhase::NeedsPrepare;
+                if is_sheet {
+                    let (mut trimmed, _) = trim_image(&event.image, current_meta);
+                    fill_transparent_pixels(&mut trimmed);
+                    state.sheet_images.push(trimmed);
+                    if pass_index + 1 < total_passes {
+                        state.index = pass_index + 1;
+                        state.phase = CapturePhase::NeedsPrepare;
+                    } else {
+                        let sheet = compose_contact_sheet(&state.sheet_images);
+                        if let Some(out) = &sheet_output {
+                            pool.submit(SaveJob {
+                                image: sheet,
+                                output: out.clone(),
+                                mode: RenderMode::Lit,
+                                ktx2: ktx2.clone(),
+                                meta: None,
+                                skip_trim: true,
+                            });
+                        }
+                        state.phase = CapturePhase::WaitingForSaves;
+                    }
                 } else {
-                    state.phase = CapturePhase::WaitingForSaves;
+                    pool.submit(SaveJob {
+                        image: event.image.clone(),
+                        output: pass.output.clone(),
+                        mode: pass.mode,
+                        ktx2: ktx2.clone(),
+                        meta: current_meta,
+                        skip_trim: false,
+                    });
+                    if pass_index + 1 < total_passes {
+                        state.index = pass_index + 1;
+                        state.phase = CapturePhase::NeedsPrepare;
+                    } else {
+                        state.phase = CapturePhase::WaitingForSaves;
+                    }
                 }
             },
         );
@@ -654,13 +682,85 @@ fn fill_component_to_f16_bits(value: f32) -> u16 {
     }
 }
 
+fn compose_contact_sheet(images: &[Image]) -> Image {
+    let n = images.len();
+    if n == 0 {
+        return Image::new_fill(
+            bevy::render::render_resource::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            bevy::render::render_resource::TextureDimension::D2,
+            &[0, 0, 0, 0],
+            TextureFormat::Rgba8UnormSrgb,
+            bevy::asset::RenderAssetUsages::default(),
+        );
+    }
+    let cols = (n as f32).sqrt().ceil() as u32;
+    let rows = (n as u32).div_ceil(cols);
+    let cell_w = images.iter().map(Image::width).max().unwrap_or(1);
+    let cell_h = images.iter().map(Image::height).max().unwrap_or(1);
+    let pad = 8u32;
+    let total_w = cols * cell_w + (cols + 1) * pad;
+    let total_h = rows * cell_h + (rows + 1) * pad;
+    let mut canvas = vec![0u8; (total_w as usize) * (total_h as usize) * 4];
+
+    for (idx, img) in images.iter().enumerate() {
+        let col = (idx as u32) % cols;
+        let row = (idx as u32) / cols;
+        let dst_x0 = pad + col * (cell_w + pad) + (cell_w - img.width()) / 2;
+        let dst_y0 = pad + row * (cell_h + pad) + (cell_h - img.height()) / 2;
+        let Some(src) = img.data.as_ref() else {
+            continue;
+        };
+        let is_f16 = img.texture_descriptor.format == TextureFormat::Rgba16Float;
+        let bpp = if is_f16 { 8 } else { 4 };
+        for y in 0..img.height() {
+            for x in 0..img.width() {
+                let si = ((y * img.width() + x) as usize) * bpp;
+                let di = (((dst_y0 + y) * total_w + (dst_x0 + x)) as usize) * 4;
+                if is_f16 {
+                    let to_u8 = |b: &[u8]| -> u8 {
+                        let bits = u16::from_le_bytes([b[0], b[1]]);
+                        let v = (f16_bytes_to_u16(&bits.to_le_bytes()) as f32) / 65535.0;
+                        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                    };
+                    canvas[di] = to_u8(&src[si..si + 2]);
+                    canvas[di + 1] = to_u8(&src[si + 2..si + 4]);
+                    canvas[di + 2] = to_u8(&src[si + 4..si + 6]);
+                    canvas[di + 3] = to_u8(&src[si + 6..si + 8]);
+                } else {
+                    canvas[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                }
+            }
+        }
+    }
+
+    Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: total_w,
+            height: total_h,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        canvas,
+        TextureFormat::Rgba8UnormSrgb,
+        bevy::asset::RenderAssetUsages::default(),
+    )
+}
+
 fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
     let is_ktx2 = job
         .output
         .extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
-    let (mut image, meta) = trim_image(&job.image, job.meta);
+    let (mut image, meta) = if job.skip_trim {
+        (job.image.clone(), job.meta)
+    } else {
+        trim_image(&job.image, job.meta)
+    };
     fill_transparent_pixels(&mut image);
     if is_ktx2 {
         save_ktx2(&image, &job.output, job.mode, &job.ktx2)?;
@@ -1229,6 +1329,8 @@ mod tests {
                 light: None,
                 view_control: ViewControl::default(),
                 mode: RenderMode::default(),
+                wireframe: false,
+                sheet: false,
                 ortho: false,
                 scale: None,
                 msaa: None,
