@@ -85,6 +85,7 @@ glbviewer --view -30,45 path/to/model.glb
 | Y                                  | Toggle world-space Y height mode        |
 | A                                  | Toggle unlit albedo (base color) mode   |
 | S                                  | Toggle directional sun shadow pass mode |
+| Esc                                | Close the window                        |
 
 Only the first scene in the file (`Scene0`) is shown.
 

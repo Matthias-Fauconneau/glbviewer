@@ -5,7 +5,6 @@ members = ["."]
 name = "glbviewer"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
 description = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models"
 license-file = "LICENSE"
 
