@@ -185,6 +185,7 @@ pub struct Ktx2Options {
 pub struct CliOptions {
     pub model: ModelPath,
     pub output: Option<PathBuf>,
+    pub overwrite: bool,
     pub size: RenderSize,
     pub resolution: Option<u32>,
     pub view: ViewAngle,
@@ -268,6 +269,10 @@ struct CliArgs {
     /// Save a single render to a .png or .ktx2 file without opening a window.
     #[arg(long, value_name = "FILE.PNG|FILE.KTX2", value_parser = parse_output_path)]
     output: Option<PathBuf>,
+
+    /// Overwrite existing output files instead of failing.
+    #[arg(short = 'f', long, requires = "output")]
+    overwrite: bool,
 
     /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; the model is fitted tightly to this size and empty borders are trimmed, so saved images may be smaller; supports math expressions [default: 512x384].
     #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
@@ -395,6 +400,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     Ok(CliOptions {
         model,
         output: parsed.output,
+        overwrite: parsed.overwrite,
         size: parsed.size.unwrap_or_default(),
         resolution: parsed.resolution,
         view: views[0].angle,

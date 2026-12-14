@@ -106,6 +106,7 @@ enum CapturePhase {
 struct SaveJob {
     image: Image,
     output: PathBuf,
+    overwrite: bool,
     mode: RenderMode,
     ktx2: Ktx2Options,
     meta: Option<RenderMetadata>,
@@ -346,6 +347,7 @@ fn request_capture(
     let ktx2 = options.ktx2.clone();
     let is_sheet = options.sheet;
     let sheet_output = options.output.clone();
+    let overwrite = options.overwrite;
     commands
         .spawn(Screenshot::image(target))
         .observe(
@@ -365,6 +367,7 @@ fn request_capture(
                             pool.submit(SaveJob {
                                 image: sheet,
                                 output: out.clone(),
+                                overwrite,
                                 mode: RenderMode::Lit,
                                 ktx2: ktx2.clone(),
                                 meta: None,
@@ -377,6 +380,7 @@ fn request_capture(
                     pool.submit(SaveJob {
                         image: event.image.clone(),
                         output: pass.output.clone(),
+                        overwrite,
                         mode: pass.mode,
                         ktx2: ktx2.clone(),
                         meta: current_meta,
@@ -750,6 +754,17 @@ fn compose_contact_sheet(images: &[Image]) -> Image {
     )
 }
 
+fn open_output_file(path: &Path, overwrite: bool) -> Result<fs::File, std::io::Error> {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if overwrite {
+        opts.create(true).truncate(true);
+    } else {
+        opts.create_new(true);
+    }
+    opts.open(path)
+}
+
 fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
     let is_ktx2 = job
         .output
@@ -763,12 +778,12 @@ fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
     };
     fill_transparent_pixels(&mut image);
     if is_ktx2 {
-        save_ktx2(&image, &job.output, job.mode, &job.ktx2)?;
+        save_ktx2(&image, &job.output, job.overwrite, job.mode, &job.ktx2)?;
     } else {
-        save_png(&image, &job.output, job.mode == RenderMode::WorldY)?;
+        save_png(&image, &job.output, job.overwrite, job.mode == RenderMode::WorldY)?;
     }
     if let Some(meta) = meta {
-        save_metadata(&meta, &job.output.with_extension("json"))?;
+        save_metadata(&meta, &job.output.with_extension("json"), job.overwrite)?;
     }
     Ok(())
 }
@@ -776,6 +791,7 @@ fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
 fn save_metadata(
     meta: &RenderMetadata,
     path: &Path,
+    overwrite: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -786,7 +802,7 @@ fn save_metadata(
         "base_resolution": meta.base_resolution,
         "center_offset_px": meta.center_offset_px,
     });
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = open_output_file(path, overwrite)?;
     serde_json::to_writer_pretty(&mut file, &json)?;
     Ok(())
 }
@@ -794,6 +810,7 @@ fn save_metadata(
 fn save_ktx2(
     image: &Image,
     path: &Path,
+    overwrite: bool,
     mode: RenderMode,
     ktx2_opts: &Ktx2Options,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -929,7 +946,7 @@ fn save_ktx2(
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = open_output_file(path, overwrite)?;
     if let Err(err) = file.write_all(&bytes) {
         drop(file);
         let _ = fs::remove_file(path);
@@ -941,6 +958,7 @@ fn save_ktx2(
 fn save_png(
     image: &Image,
     path: &Path,
+    overwrite: bool,
     grayscale_16: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dynamic = if image.texture_descriptor.format == TextureFormat::Rgba16Float {
@@ -955,7 +973,7 @@ fn save_png(
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    let mut file = open_output_file(path, overwrite)?;
     if let Err(err) = dynamic.write_to(&mut file, image::ImageFormat::Png) {
         drop(file);
         let _ = fs::remove_file(path);
@@ -1079,10 +1097,11 @@ mod tests {
             .unwrap()
             .copy_from_slice(&[10, 20, 30, 0]);
 
-        save_png(&image, &path, false).unwrap();
+        save_png(&image, &path, false, false).unwrap();
         let saved = image::open(&path).unwrap().to_rgba8();
         assert_eq!(saved.get_pixel(0, 0).0, [10, 20, 30, 0]);
-        assert!(save_png(&image, &path, false).is_err());
+        assert!(save_png(&image, &path, false, false).is_err());
+        save_png(&image, &path, true, false).unwrap();
 
         fs::remove_file(path).unwrap();
     }
@@ -1103,7 +1122,7 @@ mod tests {
             .collect();
         image.data.as_mut().unwrap().copy_from_slice(&bytes);
 
-        save_png(&image, &path, false).unwrap();
+        save_png(&image, &path, false, false).unwrap();
         let decoded = image::open(&path).unwrap();
         assert_eq!(decoded.color(), image::ColorType::Rgba16);
         let rgba16 = decoded.to_rgba16();
@@ -1130,7 +1149,7 @@ mod tests {
         .collect();
         image.data.as_mut().unwrap().copy_from_slice(&bytes);
 
-        save_png(&image, &path, true).unwrap();
+        save_png(&image, &path, false, true).unwrap();
         let decoded = image::open(&path).unwrap();
         assert_eq!(decoded.color(), image::ColorType::L16);
         let luma16 = decoded.to_luma16();
@@ -1323,6 +1342,7 @@ mod tests {
                     file: "model.glb".into(),
                 },
                 output: Some(PathBuf::from("out.png")),
+                overwrite: false,
                 size: RenderSize::default(),
                 resolution: None,
                 view: ViewAngle::default(),

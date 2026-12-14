@@ -100,6 +100,7 @@ mod tests {
                 file: "model.glb".into(),
             },
             output: None,
+            overwrite: false,
             size: RenderSize::default(),
             resolution: None,
             view,
