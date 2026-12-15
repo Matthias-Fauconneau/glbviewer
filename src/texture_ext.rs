@@ -18,18 +18,11 @@
 use std::{
     borrow::Cow,
     collections::HashSet,
+    fs,
     path::{Path, PathBuf},
-    time::Duration,
 };
 
 use base64::Engine;
-use bevy::{
-    asset::io::{
-        AssetReader, AssetReaderError, AssetSource, AssetSourceBuilder, ErasedAssetReader,
-        PathStream, Reader, VecReader, file::FileAssetReader,
-    },
-    prelude::*,
-};
 use serde_json::{Value, json};
 
 const WEBP: &str = "EXT_texture_webp";
@@ -54,144 +47,136 @@ const KTX2_HEADER_LEN: usize = 48;
 /// KTX2 `supercompressionScheme` for BasisLZ, which always holds ETC1S data.
 const KTX2_BASIS_LZ: u32 = 1;
 
-/// The default asset source, reading files under `dir` through a
-/// [`PatchingReader`] and watching `dir` for changes. Must be registered before
-/// `AssetPlugin`.
-pub fn asset_source(dir: String) -> AssetSourceBuilder {
-    let reader_dir = dir.clone();
-    AssetSourceBuilder::new(move || {
-        Box::new(PatchingReader(Box::new(FileAssetReader::new(&reader_dir))))
-    })
-    .with_watcher(AssetSource::get_default_watcher(
-        dir,
-        Duration::from_millis(300),
-    ))
-    .with_watch_warning(AssetSource::get_default_watch_warning())
+/// Rewrites `.gltf`/`.glb` bytes if needed so `EXT_texture_webp` and
+/// `KHR_texture_basisu` textures without a core `source` are resolved, and
+/// undecodable ETC1S textures are detached from materials.
+pub fn patch_gltf_bytes(path: &Path, bytes: Vec<u8>) -> Vec<u8> {
+    if !is_gltf(path) {
+        return bytes;
+    }
+    patch(path, &bytes).unwrap_or(bytes)
 }
 
-/// Wraps another reader, rewriting `.gltf`/`.glb` files as described in the
-/// module docs and passing everything else through untouched.
-pub struct PatchingReader(pub Box<dyn ErasedAssetReader>);
+fn patch(path: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
+    let parts = split(bytes)?;
+    let mut root: Value = serde_json::from_slice(parts.json).ok()?;
+    if !needs_patch(&root) {
+        return None;
+    }
 
-impl AssetReader for PatchingReader {
-    async fn read<'a>(&'a self, path: &'a Path) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
-        let mut reader = self.0.read(path).await?;
-        if !is_gltf(path) {
-            return Ok(reader);
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let bin = parts.glb_tail.and_then(bin_chunk);
+    let targets = targets(&root);
+    let mut unusable = HashSet::new();
+    for target in targets.iter().filter(|target| target.extension == BASISU) {
+        let header = image_header(&root, bin, dir, target.image);
+        if header.as_deref().is_some_and(is_etc1s) {
+            eprintln!(
+                "warning: {}: texture {} only has an ETC1S Basis Universal image, which \
+                 cannot be decoded; showing the model without it",
+                path.display(),
+                target.texture,
+            );
+            unusable.insert(target.image);
         }
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await?;
-        if let Some(patched) = self.patch(path, &bytes).await {
-            bytes = patched;
-        }
-        Ok(Box::new(VecReader::new(bytes)))
     }
 
-    async fn read_meta<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> Result<Box<dyn Reader + 'a>, AssetReaderError> {
-        self.0.read_meta(path).await
-    }
-
-    async fn read_directory<'a>(
-        &'a self,
-        path: &'a Path,
-    ) -> Result<Box<PathStream>, AssetReaderError> {
-        self.0.read_directory(path).await
-    }
-
-    async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
-        self.0.is_directory(path).await
-    }
+    apply(&mut root, &targets, &unusable);
+    Some(join(serde_json::to_vec(&root).ok()?, parts.glb_tail))
 }
 
-impl PatchingReader {
-    /// The rewritten file, or `None` if it needs no changes or can't be parsed
-    /// (in which case Bevy's loader reports the problem).
-    async fn patch(&self, path: &Path, bytes: &[u8]) -> Option<Vec<u8>> {
-        let parts = split(bytes)?;
-        let mut root: Value = serde_json::from_slice(parts.json).ok()?;
-        if !needs_patch(&root) {
-            return None;
-        }
-
-        let dir = path.parent().unwrap_or(Path::new(""));
-        let bin = parts.glb_tail.and_then(bin_chunk);
-        let targets = targets(&root);
-        let mut unusable = HashSet::new();
-        for target in targets.iter().filter(|target| target.extension == BASISU) {
-            let header = self.image_header(&root, bin, dir, target.image).await;
-            if header.as_deref().is_some_and(is_etc1s) {
-                warn!(
-                    "{}: texture {} only has an ETC1S Basis Universal image, which Bevy \
-                     can't decode; showing the model without it",
-                    path.display(),
-                    target.texture,
-                );
-                unusable.insert(target.image);
-            }
-        }
-
-        apply(&mut root, &targets, &unusable);
-        Some(join(serde_json::to_vec(&root).ok()?, parts.glb_tail))
-    }
-
-    /// The first [`KTX2_HEADER_LEN`] bytes of image `image`, wherever it is
-    /// stored, or `None` if they can't be found.
-    async fn image_header(
-        &self,
-        root: &Value,
-        bin: Option<&[u8]>,
-        dir: &Path,
-        image: usize,
-    ) -> Option<Vec<u8>> {
-        let image = root.get("images")?.get(image)?;
-        let (data, offset, len): (Cow<[u8]>, usize, usize) =
-            if let Some(uri) = image.get("uri").and_then(Value::as_str) {
-                let data = self.uri_bytes(uri, dir).await?;
-                let len = data.len();
-                (data.into(), 0, len)
-            } else {
-                let view = root
-                    .get("bufferViews")?
-                    .get(usize::try_from(image.get("bufferView")?.as_u64()?).ok()?)?;
-                let buffer = root
-                    .get("buffers")?
-                    .get(usize::try_from(view.get("buffer")?.as_u64()?).ok()?)?;
-                let data = match buffer.get("uri").and_then(Value::as_str) {
-                    Some(uri) => self.uri_bytes(uri, dir).await?.into(),
-                    None => bin?.into(),
-                };
-                let offset = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0);
-                let len = view.get("byteLength")?.as_u64()?;
-                (data, offset.try_into().ok()?, len.try_into().ok()?)
+/// The first [`KTX2_HEADER_LEN`] bytes of image `image`, wherever it is
+/// stored, or `None` if they can't be found.
+fn image_header(
+    root: &Value,
+    bin: Option<&[u8]>,
+    dir: &Path,
+    image: usize,
+) -> Option<Vec<u8>> {
+    let image = root.get("images")?.get(image)?;
+    let (data, offset, len): (Cow<[u8]>, usize, usize) =
+        if let Some(uri) = image.get("uri").and_then(Value::as_str) {
+            let data = uri_bytes(uri, dir)?;
+            let len = data.len();
+            (data.into(), 0, len)
+        } else {
+            let view = root
+                .get("bufferViews")?
+                .get(usize::try_from(image.get("bufferView")?.as_u64()?).ok()?)?;
+            let buffer = root
+                .get("buffers")?
+                .get(usize::try_from(view.get("buffer")?.as_u64()?).ok()?)?;
+            let data = match buffer.get("uri").and_then(Value::as_str) {
+                Some(uri) => uri_bytes(uri, dir)?.into(),
+                None => bin?.into(),
             };
-        let end = offset.checked_add(len.min(KTX2_HEADER_LEN))?;
-        data.get(offset..end).map(<[u8]>::to_vec)
-    }
+            let offset = view.get("byteOffset").and_then(Value::as_u64).unwrap_or(0);
+            let len = view.get("byteLength")?.as_u64()?;
+            (data, offset.try_into().ok()?, len.try_into().ok()?)
+        };
+    let end = offset.checked_add(len.min(KTX2_HEADER_LEN))?;
+    data.get(offset..end).map(<[u8]>::to_vec)
+}
 
-    /// The contents of a glTF URI: a data URI, or a file relative to `dir`.
-    async fn uri_bytes(&self, uri: &str, dir: &Path) -> Option<Vec<u8>> {
-        if let Some(data) = uri.strip_prefix("data:") {
-            let (params, payload) = data.split_once(',')?;
-            return if params.ends_with(";base64") {
-                base64::engine::general_purpose::STANDARD
-                    .decode(payload)
-                    .ok()
-            } else {
-                Some(percent_encoding::percent_decode_str(payload).collect())
-            };
-        }
-        let file = percent_encoding::percent_decode_str(uri)
-            .decode_utf8()
-            .ok()?;
-        let path: PathBuf = dir.join(file.as_ref());
-        let mut reader = self.0.read(&path).await.ok()?;
-        let mut bytes = Vec::new();
-        reader.read_to_end(&mut bytes).await.ok()?;
-        Some(bytes)
+/// The contents of a glTF URI: a data URI, or a file relative to `dir`.
+fn uri_bytes(uri: &str, dir: &Path) -> Option<Vec<u8>> {
+    if let Some(data) = uri.strip_prefix("data:") {
+        let (params, payload) = data.split_once(',')?;
+        return if params.ends_with(";base64") {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .ok()
+        } else {
+            Some(percent_encoding::percent_decode_str(payload).collect())
+        };
     }
+    let file = percent_encoding::percent_decode_str(uri)
+        .decode_utf8()
+        .ok()?;
+    let path: PathBuf = dir.join(file.as_ref());
+    fs::read(&path).ok()
+}
+
+/// Decodes an embedded or external glTF image into RGBA8 pixels `(width, height, rgba)`.
+pub fn decode_image_bytes(bytes: &[u8], mime: Option<&str>) -> Result<(u32, u32, Vec<u8>), String> {
+    if bytes.starts_with(KTX2_IDENTIFIER) || mime == Some("image/ktx2") {
+        return decode_ktx2(bytes);
+    }
+    let img = match mime {
+        Some("image/png") => image::load_from_memory_with_format(bytes, image::ImageFormat::Png),
+        Some("image/jpeg") => image::load_from_memory_with_format(bytes, image::ImageFormat::Jpeg),
+        Some("image/webp") => image::load_from_memory_with_format(bytes, image::ImageFormat::WebP),
+        _ => image::load_from_memory(bytes),
+    }
+    .map_err(|e| format!("image decode failed: {e}"))?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Ok((w, h, rgba.into_raw()))
+}
+
+fn decode_ktx2(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    let reader = ktx2::Reader::new(bytes).map_err(|e| format!("invalid ktx2: {e:?}"))?;
+    let header = reader.header();
+    let width = header.pixel_width;
+    let height = header.pixel_height.max(1);
+    let level = reader
+        .levels()
+        .next()
+        .ok_or_else(|| "ktx2 has no mip levels".to_string())?;
+    let level_data = match header.supercompression_scheme {
+        None => Cow::Borrowed(level.data),
+        Some(ktx2::SupercompressionScheme::Zstandard) => {
+            // If zstd is needed, we can decompress or use basis-universal if UASTC
+            return Err("compressed KTX2 supercompression not supported directly".to_string());
+        }
+        Some(other) => return Err(format!("unsupported KTX2 supercompression: {other:?}")),
+    };
+    if header.format == Some(ktx2::Format::R8G8B8A8_SRGB)
+        || header.format == Some(ktx2::Format::R8G8B8A8_UNORM)
+    {
+        return Ok((width, height, level_data.into_owned()));
+    }
+    Err(format!("unsupported KTX2 format: {:?}", header.format))
 }
 
 fn is_gltf(path: &Path) -> bool {
@@ -481,16 +466,8 @@ mod tests {
         let png = base64::engine::general_purpose::STANDARD
             .decode(data)
             .unwrap();
-        let image = Image::from_buffer(
-            &png,
-            bevy::image::ImageType::MimeType("image/png"),
-            bevy::image::CompressedImageFormats::NONE,
-            true,
-            bevy::image::ImageSampler::Default,
-            bevy::asset::RenderAssetUsages::default(),
-        )
-        .unwrap();
-        assert_eq!(image.size(), UVec2::ONE);
+        let image = image::load_from_memory_with_format(&png, image::ImageFormat::Png).unwrap();
+        assert_eq!((image.width(), image.height()), (1, 1));
     }
 
     #[test]

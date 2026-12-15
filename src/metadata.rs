@@ -3,44 +3,10 @@
 
 use std::collections::HashSet;
 
-use bevy::{
-    camera::primitives::Aabb,
-    gltf::GltfExtras,
-    math::Affine3A,
-    mesh::{Indices, VertexAttributeValues, skinning::SkinnedMesh},
-    prelude::*,
-    window::PrimaryWindow,
-};
+use glam::Vec3;
 use serde_json::Value;
 
-use crate::{
-    camera::{self, Zoom},
-    cli::{CliOptions, RenderSize},
-    model::{Model, ModelAssetsLoaded, ModelBounds, Pivot},
-};
-
-pub struct MetadataPlugin;
-
-impl Plugin for MetadataPlugin {
-    fn build(&self, app: &mut App) {
-        app.init_resource::<SelectedParts>()
-            .init_resource::<ShowHelpers>()
-            .init_resource::<ClickTracker>()
-            .add_systems(Startup, init_helpers_from_cli)
-            .add_systems(
-                Update,
-                (
-                    extract_metadata.run_if(not(resource_exists::<ModelMetadata>)),
-                    apply_joint_poses_and_list
-                        .run_if(resource_exists::<ModelAssetsLoaded>)
-                        .run_if(not(resource_exists::<JointPosesApplied>)),
-                    pick_part_on_click,
-                    handle_metadata_keys,
-                    draw_helpers,
-                ),
-            );
-    }
-}
+use crate::model::{Aabb, LoadedPrimitive};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct UlamBounds {
@@ -99,32 +65,6 @@ pub struct UlamMetadata {
     pub triangle_count: usize,
     pub parameters: Vec<UlamParam>,
     pub submeshes: Vec<UlamSubmesh>,
-}
-
-#[derive(Resource, Debug, Clone)]
-pub struct ModelMetadata(pub UlamMetadata);
-
-/// Ordered list of spawned `Mesh3d` entities matching `submeshes[i]`.
-#[derive(Resource, Debug, Clone, Default)]
-pub struct SubmeshEntities(pub Vec<Entity>);
-
-/// Currently picked / focused submesh indices.
-#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
-pub struct SelectedParts(pub Vec<usize>);
-
-/// Whether bounding-box and coordinate-axis visualisation helpers are drawn.
-#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ShowHelpers(pub bool);
-
-#[derive(Resource, Debug, Default)]
-struct ClickTracker {
-    press_pos: Option<Vec2>,
-}
-
-fn init_helpers_from_cli(mut helpers: ResMut<ShowHelpers>, options: Option<Res<CliOptions>>) {
-    if options.is_some_and(|o| o.helpers) {
-        helpers.0 = true;
-    }
 }
 
 fn parse_vec3(v: &Value) -> Option<Vec3> {
@@ -307,140 +247,6 @@ pub fn parse_ulam_metadata(node_name: Option<String>, raw_extras: &str) -> Optio
     })
 }
 
-#[derive(Resource)]
-struct JointPosesApplied;
-
-fn apply_joint_poses_and_list(
-    mut commands: Commands,
-    model: Option<Single<Entity, With<Model>>>,
-    children: Query<&Children>,
-    skinned_query: Query<&SkinnedMesh>,
-    mut joint_query: Query<(Option<&Name>, &mut Transform, Option<&ChildOf>)>,
-    options: Option<Res<CliOptions>>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    let Some(model) = model else {
-        return;
-    };
-    let model = model.into_inner();
-    let mut joint_entities: Vec<Entity> = Vec::new();
-    for entity in children.iter_descendants(model) {
-        if let Ok(skinned) = skinned_query.get(entity) {
-            for &je in &skinned.joints {
-                if !joint_entities.contains(&je) {
-                    joint_entities.push(je);
-                }
-            }
-        }
-    }
-    if joint_entities.is_empty() {
-        if options.as_ref().is_some_and(|o| o.list_joints) {
-            println!("No skeleton joints found in this GLB.");
-            exit.write(AppExit::Success);
-        }
-        commands.insert_resource(JointPosesApplied);
-        return;
-    }
-
-    if options.as_ref().is_some_and(|o| o.list_joints) {
-        println!("Joints ({}):", joint_entities.len());
-        let names: Vec<String> = joint_entities
-            .iter()
-            .enumerate()
-            .map(|(idx, &je)| {
-                joint_query
-                    .get(je)
-                    .ok()
-                    .and_then(|(n, _, _)| n.map(|s| s.as_str().to_string()))
-                    .unwrap_or_else(|| format!("joint_{idx}"))
-            })
-            .collect();
-        for (idx, &je) in joint_entities.iter().enumerate() {
-            let parent_idx = joint_query
-                .get(je)
-                .ok()
-                .and_then(|(_, _, p)| p.and_then(|co| joint_entities.iter().position(|&e| e == co.parent())));
-            let parent_label = match parent_idx {
-                Some(pi) => format!("{} ({pi})", names[pi]),
-                None => "-".to_string(),
-            };
-            println!("  [{idx}] {} (parent: {parent_label})", names[idx]);
-        }
-        exit.write(AppExit::Success);
-    }
-
-    if let Some(opts) = options.as_ref().filter(|o| !o.poses.is_empty()) {
-        for pose in &opts.poses {
-            let target = pose.joint.to_ascii_lowercase();
-            let mut matched = false;
-            for &je in &joint_entities {
-                if let Ok((Some(name), mut transform, _)) = joint_query.get_mut(je)
-                    && name.as_str().to_ascii_lowercase() == target
-                {
-                    transform.rotation *= pose.rotation;
-                    matched = true;
-                }
-            }
-            if !matched {
-                warn!("--pose joint '{}' not found in skeleton", pose.joint);
-            }
-        }
-    }
-
-    commands.insert_resource(JointPosesApplied);
-}
-
-fn extract_metadata(
-    mut commands: Commands,
-    model: Option<Single<Entity, With<Model>>>,
-    assets_loaded: Option<Res<ModelAssetsLoaded>>,
-    children: Query<&Children>,
-    extras_query: Query<(Option<&Name>, &GltfExtras)>,
-    mesh_query: Query<(), With<Mesh3d>>,
-    options: Option<Res<CliOptions>>,
-    mut selected: ResMut<SelectedParts>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    let Some(model) = model else {
-        return;
-    };
-    let model = model.into_inner();
-
-    let mut parsed_meta = None;
-    let mut entities = Vec::new();
-    for entity in children.iter_descendants(model) {
-        if parsed_meta.is_none()
-            && let Ok((name, extras)) = extras_query.get(entity)
-        {
-            parsed_meta = parse_ulam_metadata(name.map(|n| n.as_str().to_owned()), &extras.value);
-        }
-        if mesh_query.contains(entity) {
-            entities.push(entity);
-        }
-    }
-
-    if let Some(meta) = parsed_meta {
-        if let Some(opts) = options.as_ref().filter(|o| !o.parts.is_empty()) {
-            let matching = matching_submesh_indices(&meta, &opts.parts);
-            selected.0 = meta
-                .submeshes
-                .iter()
-                .filter(|sm| matching.contains(&sm.index))
-                .map(|sm| sm.index)
-                .collect();
-        }
-        if options.as_ref().is_some_and(|o| o.list_parts) {
-            print_metadata_summary(&meta);
-            exit.write(AppExit::Success);
-        }
-        commands.insert_resource(SubmeshEntities(entities));
-        commands.insert_resource(ModelMetadata(meta));
-    } else if assets_loaded.is_some() && options.as_ref().is_some_and(|o| o.list_parts) {
-        println!("No embedded ulam metadata found in this GLB.");
-        exit.write(AppExit::Success);
-    }
-}
-
 pub fn matching_submesh_indices(meta: &UlamMetadata, part_names: &[String]) -> HashSet<usize> {
     let targets: Vec<String> = part_names.iter().map(|p| p.to_ascii_lowercase()).collect();
     meta.submeshes
@@ -490,275 +296,45 @@ pub fn print_metadata_summary(meta: &UlamMetadata) {
     }
 }
 
-fn print_submesh_line(sm: &UlamSubmesh) {
+pub fn print_submesh_line(sm: &UlamSubmesh) {
+    let name = sm.name.as_deref().unwrap_or("<unnamed>");
     let tex = sm
         .texture_size
         .map(|(w, h)| format!("{w}x{h}"))
-        .unwrap_or_else(|| "none".to_owned());
-    let sdf = sm
-        .sdf_grid
-        .as_ref()
-        .map(|g| format!(" sdf={}x{}x{}", g.res[0], g.res[1], g.res[2]))
-        .unwrap_or_default();
+        .unwrap_or_else(|| "none".into());
     println!(
-        "    [{}] {} | verts={} tris={} rough={:.2} metal={:.2} tex={}{}",
-        sm.index,
-        sm.name.as_deref().unwrap_or("-"),
-        sm.vertices,
-        sm.triangles,
-        sm.roughness,
-        sm.metallic,
-        tex,
-        sdf,
+        "    [{}] {} ({} verts, {} tris, rough={:.2}, metal={:.2}, tex={})",
+        sm.index, name, sm.vertices, sm.triangles, sm.roughness, sm.metallic, tex
     );
 }
 
-fn pick_part_on_click(
-    buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    window: Option<Single<&Window, With<PrimaryWindow>>>,
-    camera_query: Option<Single<(&Camera, &GlobalTransform), With<Camera3d>>>,
-    mut tracker: ResMut<ClickTracker>,
-    submeshes: Option<Res<SubmeshEntities>>,
-    metadata: Option<Res<ModelMetadata>>,
-    meshes: Query<(&Aabb, &GlobalTransform, &Mesh3d)>,
-    mesh_assets: Option<Res<Assets<Mesh>>>,
-    mut selected: ResMut<SelectedParts>,
-) {
-    let (Some(window), Some(camera_tuple)) = (window, camera_query) else {
-        return;
-    };
-    let Some(cursor) = window.cursor_position() else {
-        return;
-    };
-
-    if buttons.just_pressed(MouseButton::Left)
-        && !keys.pressed(KeyCode::ShiftLeft)
-        && !keys.pressed(KeyCode::ShiftRight)
-    {
-        tracker.press_pos = Some(cursor);
-    }
-
-    if !buttons.just_released(MouseButton::Left) {
-        return;
-    }
-    let Some(start) = tracker.press_pos.take() else {
-        return;
-    };
-    if start.distance(cursor) > 4.0 {
-        return;
-    }
-
-    let (camera, cam_tf) = *camera_tuple;
-    let Ok(ray) = camera.viewport_to_world(cam_tf, cursor) else {
-        return;
-    };
-    let (Some(submeshes), Some(mesh_assets)) = (submeshes, mesh_assets) else {
-        return;
-    };
-
-    let mut best: Option<(usize, f32, Vec3)> = None;
-    for (idx, &entity) in submeshes.0.iter().enumerate() {
-        let Ok((aabb, tf, mesh3d)) = meshes.get(entity) else {
-            continue;
-        };
-        let inv = tf.affine().inverse();
-        let local_origin = inv.transform_point3(ray.origin);
-        let local_dir = inv.transform_vector3(*ray.direction);
-        if !ray_intersects_aabb(local_origin, local_dir, aabb) {
+pub fn pick_submesh(
+    ray_origin: Vec3,
+    ray_dir: Vec3,
+    primitives: &[LoadedPrimitive],
+) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for prim in primitives {
+        let inv = prim.transform.inverse();
+        let local_origin = inv.transform_point3(ray_origin);
+        let local_dir = inv.transform_vector3(ray_dir);
+        if !ray_intersects_aabb(local_origin, local_dir, &prim.local_aabb) {
             continue;
         }
-        let Some(mesh) = mesh_assets.get(&mesh3d.0) else {
-            continue;
-        };
-        if let Some(t_hit) = ray_mesh_hit(local_origin, local_dir, mesh) {
-            let world_hit = tf.affine().transform_point3(local_origin + local_dir * t_hit);
-            let world_dist = ray.origin.distance(world_hit);
-            if best.is_none_or(|(_, best_d, _)| world_dist < best_d) {
-                best = Some((idx, world_dist, world_hit));
+        if let Some(t_local) = ray_mesh_hit(local_origin, local_dir, prim) {
+            let hit_world = prim.transform.transform_point3(local_origin + local_dir * t_local);
+            let dist = (hit_world - ray_origin).length();
+            if best.is_none_or(|(_, d)| dist < d) {
+                best = Some((prim.submesh_index, dist));
             }
         }
     }
-
-    if let Some((idx, _, hit_pos)) = best {
-        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if ctrl {
-            if let Some(pos) = selected.0.iter().position(|&x| x == idx) {
-                selected.0.remove(pos);
-            } else {
-                selected.0.push(idx);
-            }
-        } else {
-            selected.0 = vec![idx];
-        }
-        if let Some(meta) = metadata.as_ref()
-            && let Some(sm) = meta.0.submeshes.get(idx)
-        {
-            print!("Picked ");
-            print_submesh_line(sm);
-            println!(
-                "      bounds=({:.3},{:.3},{:.3})..({:.3},{:.3},{:.3}) hit=({:.3},{:.3},{:.3})",
-                sm.bounds.min.x,
-                sm.bounds.min.y,
-                sm.bounds.min.z,
-                sm.bounds.max.x,
-                sm.bounds.max.y,
-                sm.bounds.max.z,
-                hit_pos.x,
-                hit_pos.y,
-                hit_pos.z
-            );
-        } else {
-            println!("Picked submesh [{idx}] at ({:.3}, {:.3}, {:.3})", hit_pos.x, hit_pos.y, hit_pos.z);
-        }
-    } else {
-        selected.0.clear();
-    }
+    best.map(|(idx, _)| idx)
 }
 
-fn handle_metadata_keys(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut helpers: ResMut<ShowHelpers>,
-    mut selected: ResMut<SelectedParts>,
-    metadata: Option<Res<ModelMetadata>>,
-    model_bounds: Option<Res<ModelBounds>>,
-    pivot: Option<Single<&GlobalTransform, With<Pivot>>>,
-    camera: Option<Single<(&mut Transform, &mut Projection), With<Camera3d>>>,
-    mut zoom: Option<ResMut<Zoom>>,
-    options: Option<Res<CliOptions>>,
-) {
-    if keys.just_pressed(KeyCode::KeyH) {
-        helpers.0 = !helpers.0;
-    }
-
-    if keys.just_pressed(KeyCode::KeyI)
-        && let Some(meta) = metadata.as_ref()
-    {
-        print_metadata_summary(&meta.0);
-    }
-
-    if let Some(meta) = metadata.as_ref()
-        && !meta.0.submeshes.is_empty()
-    {
-        let count = meta.0.submeshes.len();
-        if keys.just_pressed(KeyCode::BracketRight) {
-            let next = match selected.0.last().copied() {
-                Some(i) => (i + 1) % count,
-                None => 0,
-            };
-            selected.0 = vec![next];
-            print!("Selected ");
-            print_submesh_line(&meta.0.submeshes[next]);
-        } else if keys.just_pressed(KeyCode::BracketLeft) {
-            let prev = match selected.0.first().copied() {
-                Some(0) | None => count - 1,
-                Some(i) => i - 1,
-            };
-            selected.0 = vec![prev];
-            print!("Selected ");
-            print_submesh_line(&meta.0.submeshes[prev]);
-        }
-    }
-
-    if keys.just_pressed(KeyCode::KeyF)
-        && let (Some(mut cam), Some(model_bounds)) = (camera, model_bounds)
-    {
-        let target_bounds = if !selected.0.is_empty()
-            && let Some(meta) = metadata.as_ref()
-        {
-            let mut min = Vec3::splat(f32::INFINITY);
-            let mut max = Vec3::splat(f32::NEG_INFINITY);
-            let mut any = false;
-            for &idx in &selected.0 {
-                if let Some(sm) = meta.0.submeshes.get(idx) {
-                    min = min.min(sm.bounds.min);
-                    max = max.max(sm.bounds.max);
-                    any = true;
-                }
-            }
-            if any {
-                let pivot_tf = pivot.as_ref().map(|p| p.affine()).unwrap_or(Affine3A::IDENTITY);
-                let center = pivot_tf.transform_point3((min + max) * 0.5);
-                let radius = ((max - min).length() * 0.5).max(0.02);
-                ModelBounds { center, radius }
-            } else {
-                *model_bounds
-            }
-        } else {
-            *model_bounds
-        };
-
-        let size = options
-            .as_deref()
-            .map_or_else(RenderSize::default, |o| o.size);
-        let (ref mut tf, ref mut proj) = *cam;
-        let rot = tf.rotation;
-        camera::frame_camera_for_rotation(&target_bounds, tf, proj, rot, size, None);
-        if let Some(z) = zoom.as_deref_mut() {
-            z.reset();
-        }
-    }
-}
-
-fn draw_helpers(
-    mut gizmos: Gizmos,
-    helpers: Res<ShowHelpers>,
-    selected: Res<SelectedParts>,
-    metadata: Option<Res<ModelMetadata>>,
-    model_bounds: Option<Res<ModelBounds>>,
-    pivot: Option<Single<&GlobalTransform, With<Pivot>>>,
-) {
-    let pivot_tf = pivot
-        .map(|p| p.compute_transform())
-        .unwrap_or(Transform::IDENTITY);
-
-    if helpers.0 {
-        if let Some(meta) = metadata.as_ref() {
-            let b = &meta.0.bounds;
-            let tf = pivot_tf * Transform::from_translation(b.center).with_scale(b.size);
-            gizmos.cube(tf, Color::srgba(0.35, 0.85, 0.95, 0.75));
-
-            let axis_len = (b.size.length() * 0.15).max(0.15);
-            let origin = pivot_tf.transform_point(Vec3::ZERO);
-            let right = pivot_tf.rotation * Vec3::X * axis_len;
-            let up = pivot_tf.rotation
-                * meta
-                    .0
-                    .coordinate_system
-                    .as_ref()
-                    .map_or(Vec3::Y, |cs| cs.up)
-                * axis_len;
-            let forward = pivot_tf.rotation
-                * meta
-                    .0
-                    .coordinate_system
-                    .as_ref()
-                    .map_or(Vec3::Z, |cs| cs.forward)
-                * axis_len;
-            gizmos.line(origin, origin + right, Color::srgb(0.95, 0.25, 0.25));
-            gizmos.line(origin, origin + up, Color::srgb(0.25, 0.95, 0.35));
-            gizmos.line(origin, origin + forward, Color::srgb(0.30, 0.55, 0.95));
-        } else if let Some(mb) = model_bounds.as_ref() {
-            let tf = Transform::from_translation(mb.center).with_scale(Vec3::splat(mb.radius * 2.0));
-            gizmos.cube(tf, Color::srgba(0.35, 0.85, 0.95, 0.55));
-        }
-    }
-
-    if let Some(meta) = metadata.as_ref() {
-        for &idx in &selected.0 {
-            if let Some(sm) = meta.0.submeshes.get(idx) {
-                let b = &sm.bounds;
-                let tf = pivot_tf
-                    * Transform::from_translation(b.center).with_scale(b.size.max(Vec3::splat(0.005)));
-                gizmos.cube(tf, Color::srgb(1.0, 0.82, 0.15));
-            }
-        }
-    }
-}
-
-fn ray_intersects_aabb(origin: Vec3, dir: Vec3, aabb: &Aabb) -> bool {
-    let min = Vec3::from(aabb.center) - Vec3::from(aabb.half_extents);
-    let max = Vec3::from(aabb.center) + Vec3::from(aabb.half_extents);
+pub fn ray_intersects_aabb(origin: Vec3, dir: Vec3, aabb: &Aabb) -> bool {
+    let min = aabb.center - aabb.half_extents;
+    let max = aabb.center + aabb.half_extents;
     let mut tmin = 0.0_f32;
     let mut tmax = f32::INFINITY;
     for k in 0..3 {
@@ -783,7 +359,7 @@ fn ray_intersects_aabb(origin: Vec3, dir: Vec3, aabb: &Aabb) -> bool {
     true
 }
 
-fn ray_triangle(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
+pub fn ray_triangle(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option<f32> {
     let e1 = v1 - v0;
     let e2 = v2 - v0;
     let pvec = dir.cross(e2);
@@ -806,51 +382,40 @@ fn ray_triangle(origin: Vec3, dir: Vec3, v0: Vec3, v1: Vec3, v2: Vec3) -> Option
     (t > 1e-5).then_some(t)
 }
 
-fn ray_mesh_hit(origin: Vec3, dir: Vec3, mesh: &Mesh) -> Option<f32> {
-    let Some(VertexAttributeValues::Float32x3(positions)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION)
-    else {
-        return None;
-    };
+pub fn ray_mesh_hit(origin: Vec3, dir: Vec3, prim: &LoadedPrimitive) -> Option<f32> {
     let mut best: Option<f32> = None;
-    match mesh.indices() {
-        Some(Indices::U32(idx)) => {
-            for tri in idx.chunks_exact(3) {
-                let v0 = Vec3::from(positions[tri[0] as usize]);
-                let v1 = Vec3::from(positions[tri[1] as usize]);
-                let v2 = Vec3::from(positions[tri[2] as usize]);
-                if let Some(t) = ray_triangle(origin, dir, v0, v1, v2)
-                    && best.is_none_or(|b| t < b)
-                {
-                    best = Some(t);
-                }
-            }
-        }
-        Some(Indices::U16(idx)) => {
-            for tri in idx.chunks_exact(3) {
-                let v0 = Vec3::from(positions[tri[0] as usize]);
-                let v1 = Vec3::from(positions[tri[1] as usize]);
-                let v2 = Vec3::from(positions[tri[2] as usize]);
-                if let Some(t) = ray_triangle(origin, dir, v0, v1, v2)
-                    && best.is_none_or(|b| t < b)
-                {
-                    best = Some(t);
-                }
-            }
-        }
-        None => {
-            for tri in positions.chunks_exact(3) {
-                let v0 = Vec3::from(tri[0]);
-                let v1 = Vec3::from(tri[1]);
-                let v2 = Vec3::from(tri[2]);
-                if let Some(t) = ray_triangle(origin, dir, v0, v1, v2)
-                    && best.is_none_or(|b| t < b)
-                {
-                    best = Some(t);
-                }
-            }
+    for tri in prim.indices.chunks_exact(3) {
+        let v0 = Vec3::from(prim.positions[tri[0] as usize]);
+        let v1 = Vec3::from(prim.positions[tri[1] as usize]);
+        let v2 = Vec3::from(prim.positions[tri[2] as usize]);
+        if let Some(t) = ray_triangle(origin, dir, v0, v1, v2)
+            && best.is_none_or(|b| t < b)
+        {
+            best = Some(t);
         }
     }
     best
+}
+
+pub fn box_edges(min: Vec3, max: Vec3) -> Vec<([f32; 3], [f32; 3])> {
+    let corners = [
+        Vec3::new(min.x, min.y, min.z),
+        Vec3::new(max.x, min.y, min.z),
+        Vec3::new(max.x, min.y, max.z),
+        Vec3::new(min.x, min.y, max.z),
+        Vec3::new(min.x, max.y, min.z),
+        Vec3::new(max.x, max.y, min.z),
+        Vec3::new(max.x, max.y, max.z),
+        Vec3::new(min.x, max.y, max.z),
+    ];
+    let idx = [
+        (0, 1), (1, 2), (2, 3), (3, 0),
+        (4, 5), (5, 6), (6, 7), (7, 4),
+        (0, 4), (1, 5), (2, 6), (3, 7),
+    ];
+    idx.into_iter()
+        .map(|(a, b)| (corners[a].to_array(), corners[b].to_array()))
+        .collect()
 }
 
 #[cfg(test)]

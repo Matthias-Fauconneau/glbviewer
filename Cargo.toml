@@ -1,5 +1,5 @@
 [workspace]
-members = ["."]
+members = [".", "crates/shaders"]
 
 [package]
 name = "glbviewer"
@@ -10,18 +10,25 @@ license-file = "LICENSE"
 
 [dependencies]
 base64 = "0.23"
-# Only the 3D stack: no audio, UI or 2D. `jpeg` is not on by default but is
-# needed for the many glTF files with JPEG textures.
-bevy = { version = "0.20", default-features = false, features = ["3d", "file_watcher", "jpeg", "webp", "basis-universal"] }
+bytemuck = { version = "1", features = ["derive"] }
 clap = { version = "4", features = ["derive"] }
 ctt = { version = "0.6.1", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt"] }
-image = { version = "0.25.10", default-features = false, features = ["png"] }
-fasteval= '*'
+fasteval = '*'
+glam = "0.30"
+gltf = { version = "1.4", features = ["names", "utils", "extras"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+ktx2 = "0.5"
+basis-universal = "0.3"
+notify = "8"
 percent-encoding = "2"
 serde_json = "1.0.154"
+vulkano = { git = "https://github.com/vulkano-rs/vulkano", default-features = false, features = ["macros"] }
+ui = { git = "https://github.com/Matthias-Fauconneau/ui" }
+vulkano-spirv = { git = "https://github.com/Matthias-Fauconneau/vulkano-spirv" }
 
-# Bevy is unusably slow unoptimised; optimise dependencies (but not this crate,
-# to keep incremental builds fast) in dev builds too.
+[build-dependencies]
+glbviewer-shaders = { path = "crates/shaders" }
+
 [profile.dev]
 opt-level = 1
 
@@ -30,11 +37,12 @@ opt-level = 3
 
 # Local release builds: fast compilation without whole-graph LTO.
 [profile.release]
+opt-level = 1
+
+[profile.release.package."*"]
 opt-level = 3
 strip = "debuginfo"
 
-# Distribution builds as recommended by Bevy: optimise across the whole crate
-# graph for a faster, smaller binary at the cost of longer build times.
 [profile.dist]
 inherits = "release"
 codegen-units = 1

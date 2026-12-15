@@ -1,8 +1,17 @@
 //! Command-line argument handling.
 
-use bevy::prelude::{Msaa, Quat, Resource, Vec3};
+use glam::{EulerRot, Quat, Vec3};
 use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 use std::{collections::HashSet, ffi::OsString, fmt, io, path::{Path, PathBuf}};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Msaa {
+    Off = 1,
+    Sample2 = 2,
+    #[default]
+    Sample4 = 4,
+    Sample8 = 8,
+}
 
 /// The model to view, split into the parts Bevy's asset system needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,7 +87,7 @@ impl LightAngle {
 }
 
 /// How mouse-dragging rotates the model.
-#[derive(Resource, ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ViewControl {
     /// Keeps the model's vertical axis upright (yaw around vertical axis, then pitch).
     #[default]
@@ -88,7 +97,7 @@ pub enum ViewControl {
 }
 
 /// Shading/visualization mode for rendering the model.
-#[derive(Resource, ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RenderMode {
     /// Standard lit PBR rendering.
     #[default]
@@ -187,7 +196,7 @@ pub struct JointPose {
 }
 
 /// Parsed command-line options, independent of the argument parsing library.
-#[derive(Resource, Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
     pub model: ModelPath,
     pub output: Option<PathBuf>,
@@ -774,7 +783,7 @@ fn parse_joint_pose(value: &str) -> Result<JointPose, String> {
     let roll = if parts.len() == 3 { eval_deg(parts[2])? } else { 0.0 };
     Ok(JointPose {
         joint: joint.to_string(),
-        rotation: Quat::from_euler(bevy::prelude::EulerRot::YXZ, yaw, pitch, roll),
+        rotation: Quat::from_euler(EulerRot::YXZ, yaw, pitch, roll),
     })
 }
 
@@ -1180,11 +1189,11 @@ mod tests {
 
         // Right view (yaw +90°): camera sits on +X looking toward the origin.
         let right = parse_view("right").unwrap().camera_rotation();
-        assert!((right * bevy::prelude::Vec3::Z).abs_diff_eq(bevy::prelude::Vec3::X, 1e-5));
+        assert!((right * Vec3::Z).abs_diff_eq(Vec3::X, 1e-5));
 
         // Top view (pitch +90°): camera sits on +Y looking down toward the origin.
         let top = parse_view("top").unwrap().camera_rotation();
-        assert!((top * bevy::prelude::Vec3::Z).abs_diff_eq(bevy::prelude::Vec3::Y, 1e-5));
+        assert!((top * Vec3::Z).abs_diff_eq(Vec3::Y, 1e-5));
     }
 
     #[test]
@@ -1276,19 +1285,17 @@ mod tests {
 
     #[test]
     fn light_rotation_shines_from_expected_direction() {
-        use bevy::prelude::{Transform, Vec3};
-
         // Front (0, 0): shines from +Z toward -Z.
-        let front = Transform::from_rotation(parse_light("0,0").unwrap().rotation()).forward();
-        assert!(front.as_vec3().abs_diff_eq(Vec3::NEG_Z, 1e-5));
+        let front = parse_light("0,0").unwrap().rotation() * Vec3::NEG_Z;
+        assert!(front.abs_diff_eq(Vec3::NEG_Z, 1e-5));
 
         // Right (90, 0): shines from +X toward -X.
-        let right = Transform::from_rotation(parse_light("90,0").unwrap().rotation()).forward();
-        assert!(right.as_vec3().abs_diff_eq(Vec3::NEG_X, 1e-5));
+        let right = parse_light("90,0").unwrap().rotation() * Vec3::NEG_Z;
+        assert!(right.abs_diff_eq(Vec3::NEG_X, 1e-5));
 
         // Top (0, 90): shines straight down from +Y toward -Y.
-        let top = Transform::from_rotation(parse_light("0,90").unwrap().rotation()).forward();
-        assert!(top.as_vec3().abs_diff_eq(Vec3::NEG_Y, 1e-5));
+        let top = parse_light("0,90").unwrap().rotation() * Vec3::NEG_Z;
+        assert!(top.abs_diff_eq(Vec3::NEG_Y, 1e-5));
     }
 
     #[test]

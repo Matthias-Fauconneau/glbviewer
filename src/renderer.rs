@@ -1,0 +1,1215 @@
+//! Vulkano rendering pipelines, GPU resource management, and offscreen/onscreen drawing.
+
+use std::{collections::HashMap, sync::Arc};
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+use ui::vulkan::{
+    BufferContents, BufferUsage, Commands, Context, DescriptorBufferInfo, DescriptorImageInfo,
+    Format, Image, ImageCreateInfo, ImageType, ImageUsage, ImageView, Subbuffer, Vertex,
+    WriteDescriptorSet, default, from_iter, from_slice,
+};
+use vulkano::{
+    VulkanLibrary,
+    buffer::{Buffer, BufferCreateInfo, IndexBuffer},
+    command_buffer::{
+        AutoCommandBufferBuilder, CommandBufferUsage, CopyBufferToImageInfo, CopyImageToBufferInfo,
+        RenderingAttachmentInfo, RenderingAttachmentResolveInfo, RenderingInfo,
+        allocator::StandardCommandBufferAllocator,
+    },
+    descriptor_set::{
+        DescriptorSet,
+        allocator::StandardDescriptorSetAllocator,
+    },
+    device::{
+        Device, DeviceCreateInfo, DeviceFeatures, QueueCreateInfo, QueueFlags,
+        physical::PhysicalDeviceType,
+    },
+    image::{
+        ImageAspects, ImageSubresourceRange, SampleCount,
+        sampler::{Filter, Sampler, SamplerAddressMode, SamplerCreateInfo, SamplerMipmapMode},
+        view::ImageViewCreateInfo,
+    },
+    instance::{Instance, InstanceCreateInfo},
+    memory::allocator::{AllocationCreateInfo, MemoryTypeFilter, StandardMemoryAllocator},
+    pipeline::{
+        DynamicState, GraphicsPipeline, PipelineBindPoint, PipelineLayout,
+        PipelineShaderStageCreateInfo,
+        graphics::{
+            GraphicsPipelineCreateInfo,
+            color_blend::{
+                AttachmentBlend, BlendFactor, BlendOp, ColorBlendAttachmentState, ColorBlendState,
+            },
+            depth_stencil::{CompareOp, DepthState, DepthStencilState},
+            input_assembly::{InputAssemblyState, PrimitiveTopology},
+            multisample::MultisampleState,
+            rasterization::{CullMode, FrontFace, PolygonMode, RasterizationState},
+            subpass::PipelineRenderingCreateInfo,
+            vertex_input::VertexDefinition,
+            viewport::Viewport,
+        },
+    },
+    render_pass::{AttachmentLoadOp, AttachmentStoreOp},
+    shader::ShaderModule,
+    sync::{self, GpuFuture},
+};
+
+use crate::{
+    camera,
+    cli::{LightAngle, Msaa, RenderMode},
+    lighting,
+    model::{AlphaMode, LoadedModel, TextureData},
+    render::{CaptureFormat, CapturedImage},
+    uv_grid::{UV_GRID_SIZE, generate_uv_grid_pixels},
+};
+
+const SHADOW_MAP_SIZE: u32 = 2048;
+
+macro_rules! shader {
+    ($name:ident) => {
+        pub mod $name {
+            use std::sync::Arc;
+            use vulkano::{
+                VulkanError,
+                device::Device,
+                shader::ShaderModule,
+            };
+            vulkano_spirv::shader!($name);
+
+            pub fn load(device: &Arc<Device>) -> Result<Arc<ShaderModule>, VulkanError> {
+                unsafe extern "C" {
+                    #[link_name = concat!(concat!("_binary_", stringify!($name)), "_spv_start")]
+                    static START: [u8; 1];
+                    #[link_name = concat!(concat!("_binary_", stringify!($name)), "_spv_end")]
+                    static END: [u8; 1];
+                }
+                unsafe {
+                    let words: Vec<u32> = bytemuck::allocation::pod_collect_to_vec(
+                        std::slice::from_ptr_range(&START..&END),
+                    );
+                    ShaderModule::new(device, &vulkano::shader::ShaderModuleCreateInfo::new(&words))
+                }
+            }
+        }
+    };
+}
+
+shader!(shadow);
+shader!(mesh);
+shader!(lines);
+
+#[repr(C)]
+#[derive(Clone, Copy, BufferContents, Vertex)]
+pub struct MeshVertex {
+    #[format(R32G32B32_SFLOAT)]
+    pub position: [f32; 3],
+    #[format(R32G32B32_SFLOAT)]
+    pub normal: [f32; 3],
+    #[format(R32G32_SFLOAT)]
+    pub uv: [f32; 2],
+    #[format(R32G32B32A32_SFLOAT)]
+    pub color: [f32; 4],
+    #[format(R32G32B32A32_SFLOAT)]
+    pub tangent: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, BufferContents, Vertex)]
+pub struct LineVertex {
+    #[format(R32G32B32_SFLOAT)]
+    pub position: [f32; 3],
+    #[format(R32G32B32A32_SFLOAT)]
+    pub color: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ShadowUniforms {
+    light_vp: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct MeshUniforms {
+    view_proj: [[f32; 4]; 4],
+    model: [[f32; 4]; 4],
+    normal_mat: [[f32; 4]; 4],
+    light_vp: [[f32; 4]; 4],
+    base_color: [f32; 4],
+    emissive_and_cutoff: [f32; 4],
+    light_dir_and_ambient: [f32; 4],
+    camera_pos_and_y_scale: [f32; 4],
+    pbr_params: [f32; 4],
+    flags: [u32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct LineUniforms {
+    view_proj: [[f32; 4]; 4],
+}
+
+pub fn create_headless_context() -> Result<(Context, Commands), Box<dyn std::error::Error>> {
+    let vulkan = unsafe { VulkanLibrary::new() }?;
+    let instance = Instance::new(
+        &vulkan,
+        &InstanceCreateInfo {
+            enabled_layers: if cfg!(debug_assertions) {
+                &["VK_LAYER_KHRONOS_validation"]
+            } else {
+                &[]
+            },
+            ..default()
+        },
+    )?;
+
+    let mut candidates: Vec<_> = instance
+        .enumerate_physical_devices()?
+        .into_iter()
+        .filter_map(|p| {
+            let priority = match p.properties().device_type {
+                PhysicalDeviceType::DiscreteGpu => 0,
+                PhysicalDeviceType::IntegratedGpu => 1,
+                PhysicalDeviceType::VirtualGpu => 2,
+                PhysicalDeviceType::Cpu => 3,
+                _ => 4,
+            };
+            let (i, _) = p
+                .queue_family_properties()
+                .iter()
+                .enumerate()
+                .find(|&(_, q)| q.queue_flags.intersects(QueueFlags::GRAPHICS))?;
+            Some((priority, p, i as u32))
+        })
+        .collect();
+    candidates.sort_by_key(|(priority, _, _)| *priority);
+    let (_, physical_device, queue_family_index) = candidates
+        .into_iter()
+        .next()
+        .ok_or("No suitable Vulkan graphics device found")?;
+
+    let supported = physical_device.supported_features();
+    let (device, queues) = Device::new(
+        &physical_device,
+        &DeviceCreateInfo {
+            queue_create_infos: &[QueueCreateInfo {
+                queue_family_index,
+                ..default()
+            }],
+            enabled_features: &DeviceFeatures {
+                dynamic_rendering: true,
+                fill_mode_non_solid: supported.fill_mode_non_solid,
+                ..default()
+            },
+            ..default()
+        },
+    )?;
+    let [queue] = queues.try_into().unwrap();
+
+    let context = Context {
+        memory_allocator: Arc::new(StandardMemoryAllocator::new(&device, &default())),
+        command_buffer_allocator: Arc::new(StandardCommandBufferAllocator::new(&device, &default())),
+        descriptor_set_allocator: Arc::new(StandardDescriptorSetAllocator::new(&device, &default())),
+        device,
+        queue: queue.clone(),
+        format: Format::R8G8B8A8_SRGB,
+    };
+    let commands = AutoCommandBufferBuilder::primary(
+        context.command_buffer_allocator.clone(),
+        queue.queue_family_index(),
+        CommandBufferUsage::OneTimeSubmit,
+    )?;
+    Ok((context, commands))
+}
+
+struct GpuPrimitive {
+    vertex_buffer: Subbuffer<[MeshVertex]>,
+    index_buffer: Subbuffer<[u32]>,
+    index_count: u32,
+    transform: Mat4,
+    material_index: usize,
+    submesh_index: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MeshPipelineKey {
+    format: Format,
+    samples: SampleCount,
+    double_sided: bool,
+    blend: bool,
+    wireframe: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LinesPipelineKey {
+    format: Format,
+    samples: SampleCount,
+}
+
+pub struct VulkanRenderer {
+    mesh_shader: Arc<ShaderModule>,
+    lines_shader: Arc<ShaderModule>,
+    shadow_pipeline: Arc<GraphicsPipeline>,
+    mesh_pipelines: HashMap<MeshPipelineKey, Arc<GraphicsPipeline>>,
+    lines_pipelines: HashMap<LinesPipelineKey, Arc<GraphicsPipeline>>,
+    shadow_image_view: Arc<ImageView>,
+    tex_sampler: Arc<Sampler>,
+    shadow_sampler: Arc<Sampler>,
+    uv_grid_view: Arc<ImageView>,
+    white_view: Arc<ImageView>,
+    flat_normal_view: Arc<ImageView>,
+    textures: Vec<Arc<ImageView>>,
+    primitives: Vec<GpuPrimitive>,
+    model_data: LoadedModel,
+    msaa_cache: HashMap<(u32, u32, Format, SampleCount), (Arc<ImageView>, Arc<ImageView>)>,
+    depth_cache: HashMap<(u32, u32, SampleCount), Arc<ImageView>>,
+    fill_mode_non_solid: bool,
+}
+
+impl VulkanRenderer {
+    pub fn new(
+        context: &Context,
+        commands: &mut Commands,
+        model: LoadedModel,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let shadow_shader = shadow::load(&context.device)?;
+        let mesh_shader = mesh::load(&context.device)?;
+        let lines_shader = lines::load(&context.device)?;
+
+        let shadow_pipeline = build_shadow_pipeline(context, &shadow_shader)?;
+
+        let shadow_image = Image::new(
+            &context.memory_allocator,
+            &ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format: Format::D32_SFLOAT,
+                extent: [SHADOW_MAP_SIZE, SHADOW_MAP_SIZE, 1],
+                usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT | ImageUsage::SAMPLED,
+                ..default()
+            },
+            &default(),
+        )?;
+        let shadow_image_view = ImageView::new(
+            &shadow_image,
+            &ImageViewCreateInfo {
+                subresource_range: ImageSubresourceRange {
+                    aspects: ImageAspects::DEPTH,
+                    base_mip_level: 0,
+                    level_count: Some(1),
+                    base_array_layer: 0,
+                    layer_count: Some(1),
+                },
+                ..ImageViewCreateInfo::from_image(&shadow_image)
+            },
+        )?;
+
+        let tex_sampler = Sampler::new(
+            &context.device,
+            &SamplerCreateInfo {
+                mag_filter: Filter::Linear,
+                min_filter: Filter::Linear,
+                mipmap_mode: SamplerMipmapMode::Linear,
+                address_mode: [SamplerAddressMode::Repeat; 3],
+                ..default()
+            },
+        )?;
+        let shadow_sampler = Sampler::new(
+            &context.device,
+            &SamplerCreateInfo {
+                mag_filter: Filter::Nearest,
+                min_filter: Filter::Nearest,
+                address_mode: [SamplerAddressMode::ClampToEdge; 3],
+                ..default()
+            },
+        )?;
+
+        let uv_pixels = generate_uv_grid_pixels(UV_GRID_SIZE);
+        let uv_grid_view = upload_rgba8_texture(
+            context,
+            commands,
+            UV_GRID_SIZE,
+            UV_GRID_SIZE,
+            &uv_pixels,
+            Format::R8G8B8A8_SRGB,
+        )?;
+        let white_view = upload_rgba8_texture(
+            context,
+            commands,
+            1,
+            1,
+            &[255, 255, 255, 255],
+            Format::R8G8B8A8_UNORM,
+        )?;
+        let flat_normal_view = upload_rgba8_texture(
+            context,
+            commands,
+            1,
+            1,
+            &[128, 128, 255, 255],
+            Format::R8G8B8A8_UNORM,
+        )?;
+
+        let mut renderer = Self {
+            mesh_shader,
+            lines_shader,
+            shadow_pipeline,
+            mesh_pipelines: HashMap::new(),
+            lines_pipelines: HashMap::new(),
+            shadow_image_view,
+            tex_sampler,
+            shadow_sampler,
+            uv_grid_view,
+            white_view,
+            flat_normal_view,
+            textures: Vec::new(),
+            primitives: Vec::new(),
+            model_data: model.clone(),
+            msaa_cache: HashMap::new(),
+            depth_cache: HashMap::new(),
+            fill_mode_non_solid: context.device.enabled_features().fill_mode_non_solid,
+        };
+        renderer.upload_model(context, commands, model)?;
+        Ok(renderer)
+    }
+
+    pub fn model(&self) -> &LoadedModel {
+        &self.model_data
+    }
+
+    pub fn upload_model(
+        &mut self,
+        context: &Context,
+        commands: &mut Commands,
+        model: LoadedModel,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut gpu_textures = Vec::with_capacity(model.textures.len());
+        for tex in &model.textures {
+            let fmt = if tex.srgb {
+                Format::R8G8B8A8_SRGB
+            } else {
+                Format::R8G8B8A8_UNORM
+            };
+            gpu_textures.push(upload_texture_data(context, commands, tex, fmt)?);
+        }
+
+        let mut gpu_prims = Vec::with_capacity(model.primitives.len());
+        for prim in &model.primitives {
+            let verts: Vec<MeshVertex> = (0..prim.positions.len())
+                .map(|i| MeshVertex {
+                    position: prim.positions[i],
+                    normal: prim.normals[i],
+                    uv: prim.uvs[i],
+                    color: prim.colors[i],
+                    tangent: prim.tangents[i],
+                })
+                .collect();
+            let vertex_buffer = from_iter(context, BufferUsage::VERTEX_BUFFER, verts)?;
+            let index_buffer = from_iter(
+                context,
+                BufferUsage::INDEX_BUFFER,
+                prim.indices.iter().copied(),
+            )?;
+            gpu_prims.push(GpuPrimitive {
+                vertex_buffer,
+                index_buffer,
+                index_count: prim.indices.len() as u32,
+                transform: prim.transform,
+                material_index: prim.material_index,
+                submesh_index: prim.submesh_index,
+            });
+        }
+
+        self.textures = gpu_textures;
+        self.primitives = gpu_prims;
+        self.model_data = model;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_to_view(
+        &mut self,
+        context: &Context,
+        commands: &mut Commands,
+        target: Arc<ImageView>,
+        width: u32,
+        height: u32,
+        msaa: Msaa,
+        clear_color: [f32; 4],
+        mode: RenderMode,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        light: Option<LightAngle>,
+        world_y_scale: f32,
+        selected_parts: &[usize],
+        wireframe: bool,
+        helper_lines: &[LineVertex],
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let bounds = self.model_data.bounds.unwrap_or(crate::model::ModelBounds {
+            center: Vec3::ZERO,
+            radius: 1.0,
+        });
+        let light_vp = lighting::sun_view_proj(light, &bounds);
+        let light_dir = -lighting::sun_direction(light);
+
+        // 1. Directional shadow map pass.
+        if matches!(mode, RenderMode::Lit | RenderMode::Shadow | RenderMode::UvGrid) {
+            self.record_shadow_pass(context, commands, light_vp)?;
+        }
+
+        let target_format = target.format();
+        let samples = sample_count_for(msaa);
+
+        // 2. Main color/depth pass.
+        let (color_view, resolve_view, depth_view) = if samples != SampleCount::Sample1 {
+            let (msaa_color, msaa_depth) =
+                self.ensure_msaa_targets(context, width, height, target_format, samples)?;
+            (msaa_color, Some(target), msaa_depth)
+        } else {
+            let depth = self.ensure_depth_target(context, width, height, SampleCount::Sample1)?;
+            (target, None, depth)
+        };
+
+        commands
+            .begin_rendering(RenderingInfo {
+                color_attachments: vec![Some(RenderingAttachmentInfo {
+                    load_op: AttachmentLoadOp::Clear,
+                    store_op: if resolve_view.is_some() {
+                        AttachmentStoreOp::DontCare
+                    } else {
+                        AttachmentStoreOp::Store
+                    },
+                    clear_value: Some(clear_color.into()),
+                    resolve_info: resolve_view.map(RenderingAttachmentResolveInfo::new),
+                    ..RenderingAttachmentInfo::new(color_view)
+                })],
+                depth_attachment: Some(RenderingAttachmentInfo {
+                    load_op: AttachmentLoadOp::Clear,
+                    store_op: AttachmentStoreOp::DontCare,
+                    clear_value: Some(1.0_f32.into()),
+                    ..RenderingAttachmentInfo::new(depth_view)
+                }),
+                ..default()
+            })?
+            .set_viewport(
+                0,
+                [Viewport {
+                    offset: [0.0, height as f32],
+                    extent: [width as f32, -(height as f32)],
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]
+                .into_iter()
+                .collect(),
+            )?;
+
+        let mode_id = match mode {
+            RenderMode::Lit => 0u32,
+            RenderMode::Albedo => 1u32,
+            RenderMode::Normals => 2u32,
+            RenderMode::WorldY => 3u32,
+            RenderMode::UvGrid => 4u32,
+            RenderMode::Shadow => 5u32,
+        };
+
+        // Draw opaque/mask first, then alpha-blended.
+        for pass_blend in [false, true] {
+            for prim_idx in 0..self.primitives.len() {
+                let mat_idx = self.primitives[prim_idx].material_index;
+                let mat = &self.model_data.materials[mat_idx];
+                let is_blend = mat.alpha_mode == AlphaMode::Blend;
+                if is_blend != pass_blend {
+                    continue;
+                }
+                let double_sided = mat.double_sided || wireframe;
+                let key = MeshPipelineKey {
+                    format: target_format,
+                    samples,
+                    double_sided,
+                    blend: is_blend,
+                    wireframe: false,
+                };
+                let pipeline = self.get_or_create_mesh_pipeline(context, key)?;
+                self.draw_primitive(
+                    context,
+                    commands,
+                    &pipeline,
+                    prim_idx,
+                    mode_id,
+                    view_proj,
+                    light_vp,
+                    light_dir,
+                    camera_pos,
+                    world_y_scale,
+                    selected_parts.contains(&self.primitives[prim_idx].submesh_index),
+                )?;
+            }
+        }
+
+        // Optional wireframe overlay (when supported by device).
+        if wireframe && self.fill_mode_non_solid {
+            for prim_idx in 0..self.primitives.len() {
+                let key = MeshPipelineKey {
+                    format: target_format,
+                    samples,
+                    double_sided: true,
+                    blend: false,
+                    wireframe: true,
+                };
+                let pipeline = self.get_or_create_mesh_pipeline(context, key)?;
+                self.draw_primitive(
+                    context,
+                    commands,
+                    &pipeline,
+                    prim_idx,
+                    1,
+                    view_proj,
+                    light_vp,
+                    light_dir,
+                    camera_pos,
+                    world_y_scale,
+                    false,
+                )?;
+            }
+        }
+
+        // Optional helper lines.
+        if !helper_lines.is_empty() {
+            let line_pipeline = self.get_or_create_lines_pipeline(
+                context,
+                LinesPipelineKey {
+                    format: target_format,
+                    samples,
+                },
+            )?;
+            let layout = &line_pipeline.layout().set_layouts()[0];
+            let ubo = from_slice(
+                context,
+                BufferUsage::UNIFORM_BUFFER,
+                &[LineUniforms {
+                    view_proj: view_proj.to_cols_array_2d(),
+                }],
+            )?;
+            let buf_info = DescriptorBufferInfo {
+                buffer: Some(ubo.buffer()),
+                offset: ubo.offset(),
+                range: None,
+            };
+            let set = DescriptorSet::new(
+                &context.descriptor_set_allocator,
+                layout,
+                &[WriteDescriptorSet::buffer(0, &buf_info)],
+                &[],
+            )?;
+            let vbuf = from_iter(context, BufferUsage::VERTEX_BUFFER, helper_lines.iter().copied())?;
+            commands
+                .bind_pipeline_graphics(line_pipeline.clone())?
+                .bind_descriptor_sets(
+                    PipelineBindPoint::Graphics,
+                    line_pipeline.layout().clone(),
+                    0,
+                    set,
+                )?
+                .bind_vertex_buffers(0, vbuf)?;
+            unsafe {
+                commands.draw(helper_lines.len() as u32, 1, 0, 0)?;
+            }
+        }
+
+        commands.end_rendering()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_primitive(
+        &self,
+        context: &Context,
+        commands: &mut Commands,
+        pipeline: &Arc<GraphicsPipeline>,
+        prim_idx: usize,
+        mode_id: u32,
+        view_proj: Mat4,
+        light_vp: Mat4,
+        light_dir: Vec3,
+        camera_pos: Vec3,
+        world_y_scale: f32,
+        selected: bool,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let prim = &self.primitives[prim_idx];
+        let mat = &self.model_data.materials[prim.material_index];
+        let mut tex_flags = 0u32;
+        if mat.base_color_texture.is_some() {
+            tex_flags |= 1;
+        }
+        if mat.metallic_roughness_texture.is_some() {
+            tex_flags |= 2;
+        }
+        if mat.normal_texture.is_some() {
+            tex_flags |= 4;
+        }
+        if mat.emissive_texture.is_some() {
+            tex_flags |= 8;
+        }
+        if mat.occlusion_texture.is_some() {
+            tex_flags |= 16;
+        }
+        let alpha_mode_id = match mat.alpha_mode {
+            AlphaMode::Opaque => 0u32,
+            AlphaMode::Mask => 1u32,
+            AlphaMode::Blend => 2u32,
+        };
+        let normal_mat = prim.transform.inverse().transpose();
+        let ubo_data = MeshUniforms {
+            view_proj: view_proj.to_cols_array_2d(),
+            model: prim.transform.to_cols_array_2d(),
+            normal_mat: normal_mat.to_cols_array_2d(),
+            light_vp: light_vp.to_cols_array_2d(),
+            base_color: if mode_id == 1 && selected {
+                [0.0, 0.0, 0.0, 1.0]
+            } else {
+                mat.base_color
+            },
+            emissive_and_cutoff: [
+                mat.emissive[0],
+                mat.emissive[1],
+                mat.emissive[2],
+                mat.alpha_cutoff,
+            ],
+            light_dir_and_ambient: [light_dir.x, light_dir.y, light_dir.z, 0.08],
+            camera_pos_and_y_scale: [camera_pos.x, camera_pos.y, camera_pos.z, world_y_scale],
+            pbr_params: [
+                mat.metallic,
+                mat.roughness,
+                mat.normal_scale,
+                mat.occlusion_strength,
+            ],
+            flags: [mode_id, alpha_mode_id, tex_flags, u32::from(selected)],
+        };
+        let ubo = Buffer::from_data(
+            &context.memory_allocator,
+            &BufferCreateInfo {
+                usage: BufferUsage::UNIFORM_BUFFER,
+                ..default()
+            },
+            &AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                    | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                ..default()
+            },
+            ubo_data,
+        )?;
+        let tex_or_white = |idx: Option<usize>| -> Arc<ImageView> {
+            idx.and_then(|i| self.textures.get(i).cloned())
+                .unwrap_or_else(|| self.white_view.clone())
+        };
+        let base_view = tex_or_white(mat.base_color_texture);
+        let mr_view = tex_or_white(mat.metallic_roughness_texture);
+        let normal_view = mat
+            .normal_texture
+            .and_then(|i| self.textures.get(i).cloned())
+            .unwrap_or_else(|| self.flat_normal_view.clone());
+        let emissive_view = tex_or_white(mat.emissive_texture);
+        let occ_view = tex_or_white(mat.occlusion_texture);
+
+        let buf_info = DescriptorBufferInfo {
+            buffer: Some(ubo.buffer()),
+            offset: ubo.offset(),
+            range: None,
+        };
+        fn img_info(v: &Arc<ImageView>) -> DescriptorImageInfo<'_> {
+            DescriptorImageInfo {
+                image_view: Some(v),
+                ..default()
+            }
+        }
+        fn samp_info(s: &Arc<Sampler>) -> DescriptorImageInfo<'_> {
+            DescriptorImageInfo {
+                sampler: Some(s),
+                ..default()
+            }
+        }
+
+        let layout = &pipeline.layout().set_layouts()[0];
+        let set = DescriptorSet::new(
+            &context.descriptor_set_allocator,
+            layout,
+            &[
+                WriteDescriptorSet::buffer(0, &buf_info),
+                WriteDescriptorSet::image(1, &img_info(&base_view)),
+                WriteDescriptorSet::image(2, &img_info(&mr_view)),
+                WriteDescriptorSet::image(3, &img_info(&normal_view)),
+                WriteDescriptorSet::image(4, &img_info(&emissive_view)),
+                WriteDescriptorSet::image(5, &img_info(&occ_view)),
+                WriteDescriptorSet::image(6, &img_info(&self.shadow_image_view)),
+                WriteDescriptorSet::image(7, &img_info(&self.uv_grid_view)),
+                WriteDescriptorSet::image(8, &samp_info(&self.tex_sampler)),
+                WriteDescriptorSet::image(9, &samp_info(&self.shadow_sampler)),
+            ],
+            &[],
+        )?;
+
+        commands
+            .bind_pipeline_graphics(pipeline.clone())?
+            .bind_descriptor_sets(
+                PipelineBindPoint::Graphics,
+                pipeline.layout().clone(),
+                0,
+                set,
+            )?
+            .bind_vertex_buffers(0, prim.vertex_buffer.clone())?
+            .bind_index_buffer(IndexBuffer::U32(prim.index_buffer.clone()))?;
+        unsafe {
+            commands.draw_indexed(prim.index_count, 1, 0, 0, 0)?;
+        }
+        Ok(())
+    }
+
+    fn record_shadow_pass(
+        &self,
+        context: &Context,
+        commands: &mut Commands,
+        light_vp: Mat4,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        commands
+            .begin_rendering(RenderingInfo {
+                depth_attachment: Some(RenderingAttachmentInfo {
+                    load_op: AttachmentLoadOp::Clear,
+                    store_op: AttachmentStoreOp::Store,
+                    clear_value: Some(1.0_f32.into()),
+                    ..RenderingAttachmentInfo::new(self.shadow_image_view.clone())
+                }),
+                ..default()
+            })?
+            .set_viewport(
+                0,
+                [Viewport {
+                    offset: [0.0, SHADOW_MAP_SIZE as f32],
+                    extent: [SHADOW_MAP_SIZE as f32, -(SHADOW_MAP_SIZE as f32)],
+                    min_depth: 0.0,
+                    max_depth: 1.0,
+                }]
+                .into_iter()
+                .collect(),
+            )?;
+
+        let layout = &self.shadow_pipeline.layout().set_layouts()[0];
+        for prim in &self.primitives {
+            let ubo = Buffer::from_data(
+                &context.memory_allocator,
+                &BufferCreateInfo {
+                    usage: BufferUsage::UNIFORM_BUFFER,
+                    ..default()
+                },
+                &AllocationCreateInfo {
+                    memory_type_filter: MemoryTypeFilter::PREFER_DEVICE
+                        | MemoryTypeFilter::HOST_SEQUENTIAL_WRITE,
+                    ..default()
+                },
+                ShadowUniforms {
+                    light_vp: light_vp.to_cols_array_2d(),
+                    model: prim.transform.to_cols_array_2d(),
+                },
+            )?;
+            let buf_info = DescriptorBufferInfo {
+                buffer: Some(ubo.buffer()),
+                offset: ubo.offset(),
+                range: None,
+            };
+            let set = DescriptorSet::new(
+                &context.descriptor_set_allocator,
+                layout,
+                &[WriteDescriptorSet::buffer(0, &buf_info)],
+                &[],
+            )?;
+            commands
+                .bind_pipeline_graphics(self.shadow_pipeline.clone())?
+                .bind_descriptor_sets(
+                    PipelineBindPoint::Graphics,
+                    self.shadow_pipeline.layout().clone(),
+                    0,
+                    set,
+                )?
+                .bind_vertex_buffers(0, prim.vertex_buffer.clone())?
+                .bind_index_buffer(IndexBuffer::U32(prim.index_buffer.clone()))?;
+            unsafe {
+                commands.draw_indexed(prim.index_count, 1, 0, 0, 0)?;
+            }
+        }
+        commands.end_rendering()?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_offscreen(
+        &mut self,
+        context: &Context,
+        width: u32,
+        height: u32,
+        msaa: Msaa,
+        mode: RenderMode,
+        view_proj: Mat4,
+        camera_pos: Vec3,
+        light: Option<LightAngle>,
+        world_y_scale: f32,
+        selected_parts: &[usize],
+        wireframe: bool,
+        helper_lines: &[LineVertex],
+    ) -> Result<CapturedImage, Box<dyn std::error::Error>> {
+        let vk_format = camera::target_format(mode);
+        let cap_format = match vk_format {
+            Format::R16G16B16A16_SFLOAT => CaptureFormat::Rgba16Float,
+            _ => CaptureFormat::Rgba8UnormSrgb,
+        };
+        let bpp = match cap_format {
+            CaptureFormat::Rgba16Float => 8u64,
+            CaptureFormat::Rgba8UnormSrgb => 4u64,
+        };
+
+        let target_image = Image::new(
+            &context.memory_allocator,
+            &ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format: vk_format,
+                extent: [width, height, 1],
+                usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSFER_SRC,
+                ..default()
+            },
+            &default(),
+        )?;
+        let target_view = ImageView::new_default(&target_image)?;
+
+        let readback_buf = Buffer::new_slice::<u8>(
+            &context.memory_allocator,
+            &BufferCreateInfo {
+                usage: BufferUsage::TRANSFER_DST,
+                ..default()
+            },
+            &AllocationCreateInfo {
+                memory_type_filter: MemoryTypeFilter::PREFER_HOST
+                    | MemoryTypeFilter::HOST_RANDOM_ACCESS,
+                ..default()
+            },
+            (width as u64) * (height as u64) * bpp,
+        )?;
+
+        let mut commands = AutoCommandBufferBuilder::primary(
+            context.command_buffer_allocator.clone(),
+            context.queue.queue_family_index(),
+            CommandBufferUsage::OneTimeSubmit,
+        )?;
+        self.render_to_view(
+            context,
+            &mut commands,
+            target_view,
+            width,
+            height,
+            msaa,
+            camera::clear_color_for_mode(mode),
+            mode,
+            view_proj,
+            camera_pos,
+            light,
+            world_y_scale,
+            selected_parts,
+            wireframe,
+            helper_lines,
+        )?;
+        commands.copy_image_to_buffer(CopyImageToBufferInfo::new(
+            target_image,
+            readback_buf.clone(),
+        ))?;
+        let cmd = commands.build()?;
+        sync::now(context.device.clone())
+            .then_execute(context.queue.clone(), cmd)?
+            .then_signal_fence_and_flush()?
+            .wait(None)?;
+
+        let data = readback_buf.read()?.to_vec();
+        Ok(CapturedImage {
+            width,
+            height,
+            format: cap_format,
+            data,
+        })
+    }
+
+    fn ensure_depth_target(
+        &mut self,
+        context: &Context,
+        width: u32,
+        height: u32,
+        samples: SampleCount,
+    ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+        let key = (width, height, samples);
+        if let Some(view) = self.depth_cache.get(&key) {
+            return Ok(view.clone());
+        }
+        let image = Image::new(
+            &context.memory_allocator,
+            &ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format: Format::D32_SFLOAT,
+                extent: [width, height, 1],
+                samples,
+                usage: ImageUsage::DEPTH_STENCIL_ATTACHMENT,
+                ..default()
+            },
+            &default(),
+        )?;
+        let view = ImageView::new_default(&image)?;
+        self.depth_cache.insert(key, view.clone());
+        Ok(view)
+    }
+
+    fn ensure_msaa_targets(
+        &mut self,
+        context: &Context,
+        width: u32,
+        height: u32,
+        format: Format,
+        samples: SampleCount,
+    ) -> Result<(Arc<ImageView>, Arc<ImageView>), Box<dyn std::error::Error>> {
+        let key = (width, height, format, samples);
+        if let Some(pair) = self.msaa_cache.get(&key) {
+            return Ok(pair.clone());
+        }
+        let color_img = Image::new(
+            &context.memory_allocator,
+            &ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format,
+                extent: [width, height, 1],
+                samples,
+                usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::TRANSIENT_ATTACHMENT,
+                ..default()
+            },
+            &default(),
+        )?;
+        let color_view = ImageView::new_default(&color_img)?;
+        let depth_view = self.ensure_depth_target(context, width, height, samples)?;
+        self.msaa_cache
+            .insert(key, (color_view.clone(), depth_view.clone()));
+        Ok((color_view, depth_view))
+    }
+
+    fn get_or_create_mesh_pipeline(
+        &mut self,
+        context: &Context,
+        key: MeshPipelineKey,
+    ) -> Result<Arc<GraphicsPipeline>, Box<dyn std::error::Error>> {
+        if let Some(p) = self.mesh_pipelines.get(&key) {
+            return Ok(p.clone());
+        }
+        let vert = self.mesh_shader.entry_point("vertex").unwrap();
+        let frag = self.mesh_shader.entry_point("fragment").unwrap();
+        let vertex_input_state = MeshVertex::per_vertex().definition(&vert)?;
+        let stages = [&vert, &frag].map(PipelineShaderStageCreateInfo::new);
+        let layout = PipelineLayout::from_stages(&context.device, &stages)?;
+        let blend_state = if key.blend {
+            Some(AttachmentBlend {
+                color_blend_op: BlendOp::Add,
+                src_color_blend_factor: BlendFactor::SrcAlpha,
+                dst_color_blend_factor: BlendFactor::OneMinusSrcAlpha,
+                alpha_blend_op: BlendOp::Add,
+                src_alpha_blend_factor: BlendFactor::One,
+                dst_alpha_blend_factor: BlendFactor::OneMinusSrcAlpha,
+            })
+        } else {
+            None
+        };
+        let pipeline = GraphicsPipeline::new(
+            &context.device,
+            None,
+            &GraphicsPipelineCreateInfo {
+                stages: &stages,
+                vertex_input_state: Some(&vertex_input_state),
+                input_assembly_state: Some(&InputAssemblyState::default()),
+                viewport_state: Some(&default()),
+                rasterization_state: Some(&RasterizationState {
+                    cull_mode: if key.double_sided {
+                        CullMode::None
+                    } else {
+                        CullMode::Back
+                    },
+                    front_face: FrontFace::CounterClockwise,
+                    polygon_mode: if key.wireframe {
+                        PolygonMode::Line
+                    } else {
+                        PolygonMode::Fill
+                    },
+                    ..default()
+                }),
+                depth_stencil_state: Some(&DepthStencilState {
+                    depth: Some(DepthState {
+                        write_enable: !key.blend,
+                        compare_op: CompareOp::LessOrEqual,
+                    }),
+                    ..default()
+                }),
+                multisample_state: Some(&MultisampleState {
+                    rasterization_samples: key.samples,
+                    ..default()
+                }),
+                color_blend_state: Some(&ColorBlendState {
+                    attachments: &[ColorBlendAttachmentState {
+                        blend: blend_state,
+                        ..default()
+                    }],
+                    ..default()
+                }),
+                dynamic_state: &[DynamicState::Viewport],
+                subpass: Some(
+                    (&PipelineRenderingCreateInfo {
+                        color_attachment_formats: &[Some(key.format)],
+                        depth_attachment_format: Some(Format::D32_SFLOAT),
+                        ..default()
+                    })
+                        .into(),
+                ),
+                ..GraphicsPipelineCreateInfo::new(&layout)
+            },
+        )?;
+        self.mesh_pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+
+    fn get_or_create_lines_pipeline(
+        &mut self,
+        context: &Context,
+        key: LinesPipelineKey,
+    ) -> Result<Arc<GraphicsPipeline>, Box<dyn std::error::Error>> {
+        if let Some(p) = self.lines_pipelines.get(&key) {
+            return Ok(p.clone());
+        }
+        let vert = self.lines_shader.entry_point("vertex").unwrap();
+        let frag = self.lines_shader.entry_point("fragment").unwrap();
+        let vertex_input_state = LineVertex::per_vertex().definition(&vert)?;
+        let stages = [&vert, &frag].map(PipelineShaderStageCreateInfo::new);
+        let layout = PipelineLayout::from_stages(&context.device, &stages)?;
+        let pipeline = GraphicsPipeline::new(
+            &context.device,
+            None,
+            &GraphicsPipelineCreateInfo {
+                stages: &stages,
+                vertex_input_state: Some(&vertex_input_state),
+                input_assembly_state: Some(&InputAssemblyState {
+                    topology: PrimitiveTopology::LineList,
+                    ..default()
+                }),
+                viewport_state: Some(&default()),
+                rasterization_state: Some(&RasterizationState::default()),
+                depth_stencil_state: Some(&DepthStencilState {
+                    depth: Some(DepthState {
+                        write_enable: false,
+                        compare_op: CompareOp::LessOrEqual,
+                    }),
+                    ..default()
+                }),
+                multisample_state: Some(&MultisampleState {
+                    rasterization_samples: key.samples,
+                    ..default()
+                }),
+                color_blend_state: Some(&ColorBlendState {
+                    attachments: &[ColorBlendAttachmentState::default()],
+                    ..default()
+                }),
+                dynamic_state: &[DynamicState::Viewport],
+                subpass: Some(
+                    (&PipelineRenderingCreateInfo {
+                        color_attachment_formats: &[Some(key.format)],
+                        depth_attachment_format: Some(Format::D32_SFLOAT),
+                        ..default()
+                    })
+                        .into(),
+                ),
+                ..GraphicsPipelineCreateInfo::new(&layout)
+            },
+        )?;
+        self.lines_pipelines.insert(key, pipeline.clone());
+        Ok(pipeline)
+    }
+}
+
+fn sample_count_for(msaa: Msaa) -> SampleCount {
+    match msaa {
+        Msaa::Off => SampleCount::Sample1,
+        Msaa::Sample2 => SampleCount::Sample2,
+        Msaa::Sample4 => SampleCount::Sample4,
+        Msaa::Sample8 => SampleCount::Sample8,
+    }
+}
+
+fn build_shadow_pipeline(
+    context: &Context,
+    shader: &Arc<ShaderModule>,
+) -> Result<Arc<GraphicsPipeline>, Box<dyn std::error::Error>> {
+    let vert = shader.entry_point("vertex").unwrap();
+    let frag = shader.entry_point("fragment").unwrap();
+    let vertex_input_state = MeshVertex::per_vertex().definition(&vert)?;
+    let stages = [&vert, &frag].map(PipelineShaderStageCreateInfo::new);
+    let layout = PipelineLayout::from_stages(&context.device, &stages)?;
+    let pipeline = GraphicsPipeline::new(
+        &context.device,
+        None,
+        &GraphicsPipelineCreateInfo {
+            stages: &stages,
+            vertex_input_state: Some(&vertex_input_state),
+            input_assembly_state: Some(&InputAssemblyState::default()),
+            viewport_state: Some(&default()),
+            rasterization_state: Some(&RasterizationState {
+                cull_mode: CullMode::None,
+                front_face: FrontFace::CounterClockwise,
+                depth_bias: Some(Default::default()),
+                ..default()
+            }),
+            depth_stencil_state: Some(&DepthStencilState {
+                depth: Some(DepthState::simple()),
+                ..default()
+            }),
+            multisample_state: Some(&MultisampleState::default()),
+            dynamic_state: &[DynamicState::Viewport],
+            subpass: Some(
+                (&PipelineRenderingCreateInfo {
+                    depth_attachment_format: Some(Format::D32_SFLOAT),
+                    ..default()
+                })
+                    .into(),
+            ),
+            ..GraphicsPipelineCreateInfo::new(&layout)
+        },
+    )?;
+    Ok(pipeline)
+}
+
+fn upload_texture_data(
+    context: &Context,
+    commands: &mut Commands,
+    tex: &TextureData,
+    format: Format,
+) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+    upload_rgba8_texture(context, commands, tex.width, tex.height, &tex.rgba8, format)
+}
+
+fn upload_rgba8_texture(
+    context: &Context,
+    commands: &mut Commands,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    format: Format,
+) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+    let image = Image::new(
+        &context.memory_allocator,
+        &ImageCreateInfo {
+            image_type: ImageType::Dim2d,
+            format,
+            extent: [width.max(1), height.max(1), 1],
+            usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+            ..default()
+        },
+        &default(),
+    )?;
+    let buf = from_iter(context, BufferUsage::TRANSFER_SRC, rgba8.iter().copied())?;
+    commands.copy_buffer_to_image(CopyBufferToImageInfo::new(buf, image.clone()))?;
+    Ok(ImageView::new_default(&image)?)
+}

@@ -1,34 +1,12 @@
 //! A single shadow-casting "sun" plus a little ambient fill.
 
-use bevy::{
-    light::{CascadeShadowConfigBuilder, light_consts::lux},
-    prelude::*,
-};
+use glam::{Mat4, Vec3};
 
 use crate::{
-    camera,
-    cli::{CliOptions, LightAngle},
+    camera::Transform,
+    cli::LightAngle,
     model::ModelBounds,
 };
-
-pub struct LightingPlugin;
-
-impl Plugin for LightingPlugin {
-    fn build(&self, app: &mut App) {
-        // Low ambient fill so faces in shadow aren't pure black.
-        app.insert_resource(GlobalAmbientLight {
-            brightness: 200.0,
-            ..default()
-        })
-        .add_systems(Startup, spawn_sun)
-        .add_systems(
-            Update,
-            fit_shadows
-                .run_if(resource_added::<ModelBounds>)
-                .after(camera::frame_model),
-        );
-    }
-}
 
 /// Returns the world-space sun [`Transform`] for `light`, or the default angled
 /// overhead sun when `None`.
@@ -40,118 +18,44 @@ pub fn sun_transform(light: Option<LightAngle>) -> Transform {
     }
 }
 
-/// The sun: when `--light` is given, shines from that angle in world/scene
-/// space. Otherwise it defaults to high and off to one side in world space,
-/// staying fixed while the camera orbits around the model.
-fn spawn_sun(mut commands: Commands, options: Option<Res<CliOptions>>) {
-    let sun = DirectionalLight {
-        illuminance: lux::AMBIENT_DAYLIGHT,
-        shadow_maps_enabled: true,
-        ..default()
-    };
-    let light = options.and_then(|options| options.light);
-    commands.spawn((sun, sun_transform(light)));
+/// Returns the normalized direction the directional sun shines *toward* in world space.
+pub fn sun_direction(light: Option<LightAngle>) -> Vec3 {
+    sun_transform(light).forward().normalize_or_zero()
 }
 
-/// The default shadow cascades are sized for large outdoor scenes; fit a
-/// single cascade tightly around the model for crisp shadows at any scale.
-pub fn fit_shadows(
-    mut commands: Commands,
-    bounds: Res<ModelBounds>,
-    sun: Single<Entity, With<DirectionalLight>>,
-    camera: Single<&Transform, With<Camera3d>>,
-) {
-    // Cascade distances are measured from the camera, which looks at the
-    // model's centre.
-    let distance = (camera.translation - bounds.center).length();
-    let reach = bounds.radius * 1.5;
-    commands.entity(*sun).insert(
-        CascadeShadowConfigBuilder {
-            num_cascades: 1,
-            minimum_distance: (distance - reach).max(1e-3),
-            maximum_distance: distance + reach,
-            first_cascade_far_bound: distance + reach,
-            ..default()
-        }
-        .build(),
-    );
+/// Returns a tight orthographic light-space view-projection matrix covering `bounds`
+/// in Vulkan `[0, 1]` depth / Y-down clip space.
+pub fn sun_view_proj(light: Option<LightAngle>, bounds: &ModelBounds) -> Mat4 {
+    let tf = sun_transform(light);
+    let r = (bounds.radius * 1.1).max(0.1);
+    let light_pos = bounds.center - tf.forward() * (r * 2.0);
+    let light_tf = Transform::from_translation(light_pos).with_rotation(tf.rotation);
+    let view = light_tf.view_matrix();
+    let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.01, r * 4.0);
+    proj * view
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::{LightAngle, ModelPath, RenderSize, ViewAngle, ViewControl};
 
     #[test]
     fn spawn_sun_uses_light_option_in_world_space() {
-        let mut app = App::new();
-        let view = ViewAngle {
-            yaw_deg: 180.0,
-            pitch_deg: 0.0,
-            roll_deg: 0.0,
-        };
         let light = LightAngle {
             yaw_deg: 0.0,
             pitch_deg: 0.0,
         };
-        app.insert_resource(CliOptions {
-            model: ModelPath {
-                dir: ".".into(),
-                file: "model.glb".into(),
-            },
-            output: None,
-            overwrite: false,
-            size: RenderSize::default(),
-            resolution: None,
-            view,
-            light: Some(light),
-            view_control: ViewControl::default(),
-            mode: crate::cli::RenderMode::default(),
-            wireframe: false,
-            sheet: false,
-            ortho: false,
-            fov: None,
-            scale: None,
-            target: None,
-            zoom: None,
-            msaa: None,
-            parts: Vec::new(),
-            helpers: false,
-            list_parts: false,
-            list_joints: false,
-            poses: Vec::new(),
-            ktx2: crate::cli::Ktx2Options::default(),
-            passes: Vec::new(),
-        })
-        .add_plugins(TransformPlugin)
-        .add_systems(Startup, spawn_sun);
-
-        app.update();
-
-        let mut query = app
-            .world_mut()
-            .query_filtered::<(Option<&ChildOf>, &Transform), With<DirectionalLight>>();
-        let (child_of, transform) = query.single(app.world()).unwrap();
-        assert!(child_of.is_none());
-        // Front light (0, 0) shines from +Z toward -Z in world space, regardless of --view.
-        assert!(transform.forward().as_vec3().abs_diff_eq(Vec3::NEG_Z, 1e-5));
+        let transform = sun_transform(Some(light));
+        // Front light (0, 0) shines from +Z toward -Z in world space.
+        assert!(transform.forward().abs_diff_eq(Vec3::NEG_Z, 1e-5));
     }
 
     #[test]
     fn spawn_sun_defaults_to_world_space_without_light_option() {
-        let mut app = App::new();
-        app.add_systems(Startup, spawn_sun);
-
-        app.update();
-
-        let mut query = app
-            .world_mut()
-            .query_filtered::<(Option<&ChildOf>, &Transform), With<DirectionalLight>>();
-        let (child_of, transform) = query.single(app.world()).unwrap();
-        assert!(child_of.is_none());
+        let transform = sun_transform(None);
         let expected = Transform::from_xyz(2.0, 4.0, 3.0)
             .looking_at(Vec3::ZERO, Vec3::Y)
             .forward();
-        assert!(transform.forward().as_vec3().abs_diff_eq(expected.as_vec3(), 1e-5));
+        assert!(transform.forward().abs_diff_eq(expected, 1e-5));
     }
 }

@@ -1,279 +1,596 @@
-//! Loading the glTF file, spawning its scene and measuring its bounds.
+//! Loading glTF/GLB files, resolving buffers/textures, applying joint poses,
+//! and measuring model bounds.
 
-use bevy::{
-    asset::{LoadState, RecursiveDependencyLoadState},
-    camera::primitives::Aabb,
-    math::Affine3A,
-    mesh::VertexAttributeValues,
-    prelude::*,
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    fs,
+    path::Path,
 };
 
+use base64::Engine;
+use glam::{Mat3, Mat4, Quat, Vec3};
 
-/// Loads the glTF file `file` (relative to the asset root) and spawns its
-/// default scene under a [`Pivot`].
-pub struct ModelPlugin {
-    pub file: String,
+use crate::{
+    cli::CliOptions,
+    metadata::{self, UlamMetadata},
+    texture_ext,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Aabb {
+    pub center: Vec3,
+    pub half_extents: Vec3,
 }
 
-impl Plugin for ModelPlugin {
-    fn build(&self, app: &mut App) {
-        app.insert_resource(ModelFile(self.file.clone()))
-            .add_systems(Startup, load_model)
-            .add_systems(
-                Update,
-                (
-                    spawn_scene.run_if(resource_exists::<PendingModel>),
-                    reload_model.run_if(not(resource_exists::<PendingModel>)),
-                    check_model_dependencies.run_if(not(resource_exists::<ModelAssetsLoaded>)),
-                    measure_model.run_if(not(resource_exists::<ModelBounds>)),
-                )
-                    .chain(),
-            );
+impl Aabb {
+    pub fn from_min_max(min: Vec3, max: Vec3) -> Self {
+        Self {
+            center: (min + max) * 0.5,
+            half_extents: (max - min) * 0.5,
+        }
     }
 }
 
-/// Entity the model hangs off; rotating it spins the model around its centre.
-#[derive(Component)]
-pub struct Pivot;
-
-/// The spawned glTF scene, kept at its original world-space coordinates.
-#[derive(Component)]
-pub struct Model;
-
-/// Bounding sphere of the model in pivot space, inserted once the model has
-/// been measured. Other plugins react to it being added.
-#[derive(Resource, Debug, Clone, Copy, PartialEq)]
+/// Bounding sphere of the model in pivot space.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ModelBounds {
     pub center: Vec3,
     pub radius: f32,
 }
 
 /// Pivot-space mesh vertices of the loaded model for exact view-space bounds.
-#[derive(Resource, Debug, Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct ModelPoints(pub Vec<Vec3>);
 
-/// Inserted once the glTF asset and all of its recursive dependencies
-/// (buffers, textures, materials, scenes) have finished loading.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelAssetsLoaded;
-
-#[derive(Resource)]
-pub struct ModelFile(String);
-
-/// The glTF file while it is loading.
-#[derive(Resource)]
-struct PendingModel(Handle<Gltf>);
-
-/// Kept alive for the lifetime of the app so Bevy continues watching and
-/// hot-reloading the glTF asset.
-#[derive(Resource)]
-struct ModelHandle(Handle<Gltf>);
-
-pub fn load_model(mut commands: Commands, asset_server: Res<AssetServer>, file: Res<ModelFile>) {
-    commands.spawn((Pivot, Transform::IDENTITY, Visibility::default()));
-    let handle = asset_server.load(file.0.clone());
-    commands.insert_resource(PendingModel(handle.clone()));
-    commands.insert_resource(ModelHandle(handle));
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
 }
 
-/// Waits for the glTF to load, then spawns its default scene (or first scene
-/// if none is marked as default). Exits the app if the file cannot be used.
-fn spawn_scene(
-    mut commands: Commands,
-    pending: Res<PendingModel>,
-    asset_server: Res<AssetServer>,
-    gltfs: Res<Assets<Gltf>>,
-    file: Res<ModelFile>,
-    pivot: Single<Entity, With<Pivot>>,
-    mut exit: MessageWriter<AppExit>,
-) {
-    let scene = match asset_server.load_state(&pending.0) {
-        LoadState::NotLoaded | LoadState::Loading => return,
-        LoadState::Failed(err) => Err(err.to_string()),
-        LoadState::Loaded => gltfs
-            .get(&pending.0)
-            .and_then(gltf_scene)
-            .ok_or_else(|| "file contains no scenes".to_owned()),
-    };
-    commands.remove_resource::<PendingModel>();
+#[derive(Debug, Clone)]
+pub struct TextureData {
+    pub width: u32,
+    pub height: u32,
+    pub rgba8: Vec<u8>,
+    pub srgb: bool,
+}
 
-    match scene {
-        Ok(scene) => {
-            commands
-                .entity(*pivot)
-                .with_child((Model, WorldAssetRoot(scene)));
-        }
-        Err(err) => {
-            error!("failed to load {}: {err}", file.0);
-            exit.write(AppExit::error());
+#[derive(Debug, Clone)]
+pub struct MaterialData {
+    pub base_color: [f32; 4],
+    pub base_color_texture: Option<usize>,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub metallic_roughness_texture: Option<usize>,
+    pub normal_texture: Option<usize>,
+    pub normal_scale: f32,
+    pub emissive: [f32; 3],
+    pub emissive_texture: Option<usize>,
+    pub occlusion_texture: Option<usize>,
+    pub occlusion_strength: f32,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+}
+
+impl Default for MaterialData {
+    fn default() -> Self {
+        Self {
+            base_color: [1.0, 1.0, 1.0, 1.0],
+            base_color_texture: None,
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            emissive: [0.0, 0.0, 0.0],
+            emissive_texture: None,
+            occlusion_texture: None,
+            occlusion_strength: 1.0,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
         }
     }
 }
 
-fn gltf_scene(gltf: &Gltf) -> Option<Handle<WorldAsset>> {
-    gltf.default_scene
-        .clone()
-        .or_else(|| gltf.scenes.first().cloned())
+#[derive(Debug, Clone)]
+pub struct LoadedPrimitive {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
+    pub tangents: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+    pub transform: Mat4,
+    pub local_aabb: Aabb,
+    pub material_index: usize,
+    pub submesh_index: usize,
 }
 
-/// Replaces the spawned [`Model`] when the watched glTF asset is modified on
-/// disk, and clears [`ModelBounds`] / [`ModelAssetsLoaded`] so the reloaded
-/// model is re-centred and re-framed.
-fn reload_model(
-    mut commands: Commands,
-    mut events: MessageReader<AssetEvent<Gltf>>,
-    handle: Option<Res<ModelHandle>>,
-    gltfs: Res<Assets<Gltf>>,
-    pivot: Option<Single<Entity, With<Pivot>>>,
-    existing_model: Option<Single<Entity, With<Model>>>,
-) {
-    let (Some(handle), Some(pivot)) = (handle, pivot) else {
-        return;
-    };
-    if !events
-        .read()
-        .any(|event| event.is_modified(handle.0.id()))
-    {
-        return;
-    }
-    let Some(scene) = gltfs.get(&handle.0).and_then(gltf_scene) else {
-        warn!("reloaded glTF contains no scenes");
-        return;
-    };
-    if let Some(model) = existing_model {
-        commands.entity(*model).despawn();
-    }
-    commands
-        .entity(*pivot)
-        .with_child((Model, WorldAssetRoot(scene)));
-    commands.remove_resource::<ModelBounds>();
-    commands.remove_resource::<ModelPoints>();
-    commands.remove_resource::<ModelAssetsLoaded>();
-    commands.remove_resource::<crate::metadata::ModelMetadata>();
-    commands.remove_resource::<crate::metadata::SubmeshEntities>();
-    commands.insert_resource(crate::metadata::SelectedParts::default());
+#[derive(Debug, Clone)]
+pub struct JointInfo {
+    pub name: Option<String>,
+    pub parent_label: String,
 }
 
-/// Marks [`ModelAssetsLoaded`] once the glTF and all of its recursive
-/// dependencies (buffers, textures, materials) have finished loading.
-fn check_model_dependencies(
-    mut commands: Commands,
-    handle: Option<Res<ModelHandle>>,
-    asset_server: Res<AssetServer>,
-) {
-    let Some(handle) = handle else {
-        return;
-    };
-    match asset_server.recursive_dependency_load_state(&handle.0) {
-        RecursiveDependencyLoadState::NotLoaded | RecursiveDependencyLoadState::Loading => {}
-        RecursiveDependencyLoadState::Loaded => {
-            commands.insert_resource(ModelAssetsLoaded);
-        }
-        RecursiveDependencyLoadState::Failed(err) => {
-            warn!("some model dependencies failed to load: {err}");
-            commands.insert_resource(ModelAssetsLoaded);
-        }
-    }
+#[derive(Debug, Clone)]
+pub struct LoadedModel {
+    pub primitives: Vec<LoadedPrimitive>,
+    pub materials: Vec<MaterialData>,
+    pub textures: Vec<TextureData>,
+    pub bounds: Option<ModelBounds>,
+    pub points: ModelPoints,
+    pub metadata: Option<UlamMetadata>,
+    pub joints: Vec<JointInfo>,
+    pub selected_parts: Vec<usize>,
 }
 
-/// Once the model's meshes have bounding boxes, publish its centre and size as
-/// [`ModelBounds`].
-fn measure_model(
-    mut commands: Commands,
-    model: Single<Entity, With<Model>>,
-    pivot: Single<&GlobalTransform, With<Pivot>>,
-    children: Query<&Children>,
-    meshes: Query<(&Aabb, &GlobalTransform, Option<&Mesh3d>)>,
-    mesh_assets: Option<Res<Assets<Mesh>>>,
-    options: Option<Res<crate::cli::CliOptions>>,
-    metadata: Option<Res<crate::metadata::ModelMetadata>>,
-    assets_loaded: Option<Res<ModelAssetsLoaded>>,
-) {
-    let model = model.into_inner();
-    let part_filters = options
-        .as_ref()
-        .map(|o| o.parts.as_slice())
-        .unwrap_or(&[]);
-    if !part_filters.is_empty() && metadata.is_none() && assets_loaded.is_none() {
-        return;
-    }
-    let matching_indices = (!part_filters.is_empty()).then(|| {
-        metadata.as_ref().map(|meta| {
-            let indices = crate::metadata::matching_submesh_indices(&meta.0, part_filters);
-            if indices.is_empty() {
-                warn!("parts {:?} not found in metadata; framing full model", part_filters);
+pub fn load_model(path: &Path, options: &CliOptions) -> Result<LoadedModel, String> {
+    let raw = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let patched = texture_ext::patch_gltf_bytes(path, raw);
+    let gltf = gltf::Gltf::from_slice(&patched)
+        .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
+
+    let dir = path.parent().unwrap_or(Path::new(""));
+    let buffers = load_buffers(&gltf, dir)?;
+
+    let scene = gltf
+        .default_scene()
+        .or_else(|| gltf.scenes().next())
+        .ok_or_else(|| "file contains no scenes".to_string())?;
+
+    // Collect skeleton joints across all skins in the glTF.
+    let mut joint_nodes: Vec<usize> = Vec::new();
+    for skin in gltf.skins() {
+        for joint in skin.joints() {
+            if !joint_nodes.contains(&joint.index()) {
+                joint_nodes.push(joint.index());
             }
-            indices
-        })
-    }).flatten();
+        }
+    }
 
-    // Measure in pivot space so that rotating the model before it finished
-    // loading doesn't skew the centring.
-    let to_pivot = pivot.affine().inverse();
-    let entries: Vec<(Aabb, Affine3A, Option<Handle<Mesh>>)> = children
-        .iter_descendants(model)
-        .filter_map(|entity| meshes.get(entity).ok())
+    // Build parent map for joints.
+    let mut node_parent: HashMap<usize, usize> = HashMap::new();
+    for node in gltf.nodes() {
+        for child in node.children() {
+            node_parent.insert(child.index(), node.index());
+        }
+    }
+
+    let joint_names: Vec<String> = joint_nodes
+        .iter()
         .enumerate()
-        .filter(|(idx, _)| {
-            matching_indices
-                .as_ref()
-                .is_none_or(|set| set.is_empty() || set.contains(idx))
-        })
-        .map(|(_, (aabb, transform, mesh3d))| {
-            (
-                *aabb,
-                to_pivot * transform.affine(),
-                mesh3d.map(|m| m.0.clone()),
-            )
+        .map(|(idx, &ni)| {
+            gltf.nodes()
+                .nth(ni)
+                .and_then(|n| n.name().map(str::to_owned))
+                .unwrap_or_else(|| format!("joint_{idx}"))
         })
         .collect();
 
-    let Some((center, radius)) =
-        bounding_sphere(entries.iter().map(|(aabb, tf, _)| (*aabb, *tf)))
-    else {
-        // Not spawned yet, or bounds not computed yet; try again next frame.
-        return;
-    };
+    let joints: Vec<JointInfo> = joint_nodes
+        .iter()
+        .enumerate()
+        .map(|(idx, &ni)| {
+            let parent_label = node_parent
+                .get(&ni)
+                .and_then(|pi| joint_nodes.iter().position(|&j| j == *pi))
+                .map(|pi| format!("{} ({pi})", joint_names[pi]))
+                .unwrap_or_else(|| "-".to_string());
+            JointInfo {
+                name: Some(joint_names[idx].clone()),
+                parent_label,
+            }
+        })
+        .collect();
 
-    let mut points = Vec::new();
-    for (aabb, tf, mesh_handle) in &entries {
-        if let Some(positions) = mesh_handle
-            .as_ref()
-            .and_then(|h| mesh_assets.as_ref().and_then(|assets| assets.get(h)))
-            .and_then(|mesh| mesh.attribute(Mesh::ATTRIBUTE_POSITION))
-            .and_then(|attr| match attr {
-                VertexAttributeValues::Float32x3(pts) => Some(pts),
-                _ => None,
-            })
-        {
-            points.reserve(positions.len());
-            for &[x, y, z] in positions {
-                points.push(tf.transform_point3(Vec3::new(x, y, z)));
+    // Compute pose overrides per node index.
+    let mut pose_rotations: HashMap<usize, Quat> = HashMap::new();
+    for pose in &options.poses {
+        let target = pose.joint.to_ascii_lowercase();
+        let mut matched = false;
+        for &ni in &joint_nodes {
+            if let Some(node) = gltf.nodes().nth(ni)
+                && node
+                    .name()
+                    .is_some_and(|n| n.to_ascii_lowercase() == target)
+            {
+                pose_rotations
+                    .entry(ni)
+                    .and_modify(|q| *q *= pose.rotation)
+                    .or_insert(pose.rotation);
+                matched = true;
             }
-        } else {
-            let (c, half) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
-            for i in 0..8 {
-                let sign = Vec3::new(
-                    if i & 1 == 0 { -1.0 } else { 1.0 },
-                    if i & 2 == 0 { -1.0 } else { 1.0 },
-                    if i & 4 == 0 { -1.0 } else { 1.0 },
-                );
-                points.push(tf.transform_point3(c + half * sign));
-            }
+        }
+        if !matched {
+            eprintln!("warning: --pose joint '{}' not found in skeleton", pose.joint);
         }
     }
 
-    commands.insert_resource(ModelBounds { center, radius });
-    commands.insert_resource(ModelPoints(points));
+    // Compute world transforms for every node in the scene.
+    let mut node_world: HashMap<usize, Mat4> = HashMap::new();
+    for root in scene.nodes() {
+        compute_node_transforms(&root, Mat4::IDENTITY, &pose_rotations, &mut node_world);
+    }
+
+    // Extract metadata from any node in the scene.
+    let mut parsed_meta: Option<UlamMetadata> = None;
+    for node in gltf.nodes() {
+        if parsed_meta.is_none()
+            && let Some(extras) = node.extras()
+        {
+            parsed_meta = metadata::parse_ulam_metadata(
+                node.name().map(str::to_owned),
+                extras.get(),
+            );
+        }
+    }
+
+    // Load materials & textures.
+    let mut textures: Vec<TextureData> = Vec::new();
+    let mut tex_cache: HashMap<(usize, bool), usize> = HashMap::new();
+    let mut decode_tex = |tex: gltf::Texture<'_>, srgb: bool| -> Option<usize> {
+        let img = tex.source();
+        let key = (img.index(), srgb);
+        if let Some(&idx) = tex_cache.get(&key) {
+            return Some(idx);
+        }
+        let (bytes, mime) = resolve_image_bytes(&img, &buffers, dir)?;
+        match texture_ext::decode_image_bytes(&bytes, mime.as_deref()) {
+            Ok((width, height, rgba8)) => {
+                let idx = textures.len();
+                textures.push(TextureData {
+                    width,
+                    height,
+                    rgba8,
+                    srgb,
+                });
+                tex_cache.insert(key, idx);
+                Some(idx)
+            }
+            Err(err) => {
+                eprintln!("warning: failed to decode texture {}: {err}", img.index());
+                None
+            }
+        }
+    };
+
+    let mut materials: Vec<MaterialData> = gltf
+        .materials()
+        .map(|mat| {
+            let pbr = mat.pbr_metallic_roughness();
+            let base_color_texture = pbr
+                .base_color_texture()
+                .and_then(|info| decode_tex(info.texture(), true));
+            let metallic_roughness_texture = pbr
+                .metallic_roughness_texture()
+                .and_then(|info| decode_tex(info.texture(), false));
+            let normal_texture = mat
+                .normal_texture()
+                .and_then(|info| decode_tex(info.texture(), false));
+            let emissive_texture = mat
+                .emissive_texture()
+                .and_then(|info| decode_tex(info.texture(), true));
+            let occlusion_texture = mat
+                .occlusion_texture()
+                .and_then(|info| decode_tex(info.texture(), false));
+
+            MaterialData {
+                base_color: pbr.base_color_factor(),
+                base_color_texture,
+                metallic: pbr.metallic_factor(),
+                roughness: pbr.roughness_factor(),
+                metallic_roughness_texture,
+                normal_texture,
+                normal_scale: mat.normal_texture().map_or(1.0, |n| n.scale()),
+                emissive: mat.emissive_factor(),
+                emissive_texture,
+                occlusion_texture,
+                occlusion_strength: mat.occlusion_texture().map_or(1.0, |o| o.strength()),
+                alpha_mode: match mat.alpha_mode() {
+                    gltf::material::AlphaMode::Opaque => AlphaMode::Opaque,
+                    gltf::material::AlphaMode::Mask => AlphaMode::Mask,
+                    gltf::material::AlphaMode::Blend => AlphaMode::Blend,
+                },
+                alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.5),
+                double_sided: mat.double_sided(),
+            }
+        })
+        .collect();
+    // Default material at the end for primitives without a material.
+    let default_mat_idx = materials.len();
+    materials.push(MaterialData::default());
+
+    // Extract primitives in scene traversal order.
+    let mut primitives = Vec::new();
+    for root in scene.nodes() {
+        collect_primitives(
+            &root,
+            &node_world,
+            &buffers,
+            default_mat_idx,
+            &mut primitives,
+        );
+    }
+
+    let selected_parts = if let (Some(meta), false) = (&parsed_meta, options.parts.is_empty()) {
+        let matching = metadata::matching_submesh_indices(meta, &options.parts);
+        if matching.is_empty() {
+            eprintln!(
+                "warning: parts {:?} not found in metadata; framing full model",
+                options.parts
+            );
+        }
+        meta.submeshes
+            .iter()
+            .filter(|sm| matching.contains(&sm.index))
+            .map(|sm| sm.index)
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let (bounds, points) = measure_primitives(&primitives, &selected_parts);
+
+    Ok(LoadedModel {
+        primitives,
+        materials,
+        textures,
+        bounds,
+        points,
+        metadata: parsed_meta,
+        joints,
+        selected_parts,
+    })
+}
+
+fn load_buffers(gltf: &gltf::Gltf, dir: &Path) -> Result<Vec<Vec<u8>>, String> {
+    let mut out = Vec::new();
+    for buffer in gltf.buffers() {
+        let data = match buffer.source() {
+            gltf::buffer::Source::Bin => gltf
+                .blob
+                .clone()
+                .ok_or_else(|| "missing GLB binary chunk".to_string())?,
+            gltf::buffer::Source::Uri(uri) => resolve_uri_bytes(uri, dir)
+                .ok_or_else(|| format!("failed to load buffer URI: {uri}"))?,
+        };
+        out.push(data);
+    }
+    Ok(out)
+}
+
+fn resolve_image_bytes(
+    image: &gltf::Image<'_>,
+    buffers: &[Vec<u8>],
+    dir: &Path,
+) -> Option<(Cow<'static, [u8]>, Option<String>)> {
+    match image.source() {
+        gltf::image::Source::View { view, mime_type } => {
+            let buf = buffers.get(view.buffer().index())?;
+            let start = view.offset();
+            let end = start.checked_add(view.length())?;
+            let slice = buf.get(start..end)?.to_vec();
+            Some((Cow::Owned(slice), Some(mime_type.to_string())))
+        }
+        gltf::image::Source::Uri { uri, mime_type } => {
+            let bytes = resolve_uri_bytes(uri, dir)?;
+            Some((Cow::Owned(bytes), mime_type.map(str::to_owned)))
+        }
+    }
+}
+
+fn resolve_uri_bytes(uri: &str, dir: &Path) -> Option<Vec<u8>> {
+    if let Some(data) = uri.strip_prefix("data:") {
+        let (params, payload) = data.split_once(',')?;
+        return if params.ends_with(";base64") {
+            base64::engine::general_purpose::STANDARD
+                .decode(payload)
+                .ok()
+        } else {
+            Some(percent_encoding::percent_decode_str(payload).collect())
+        };
+    }
+    let decoded = percent_encoding::percent_decode_str(uri)
+        .decode_utf8()
+        .ok()?;
+    fs::read(dir.join(decoded.as_ref())).ok()
+}
+
+fn compute_node_transforms(
+    node: &gltf::Node<'_>,
+    parent_world: Mat4,
+    pose_rotations: &HashMap<usize, Quat>,
+    out: &mut HashMap<usize, Mat4>,
+) {
+    let (t, mut r, s) = node.transform().decomposed();
+    if let Some(&pose_rot) = pose_rotations.get(&node.index()) {
+        r = (Quat::from_array(r) * pose_rot).to_array();
+    }
+    let local = Mat4::from_scale_rotation_translation(
+        Vec3::from(s),
+        Quat::from_array(r),
+        Vec3::from(t),
+    );
+    let world = parent_world * local;
+    out.insert(node.index(), world);
+    for child in node.children() {
+        compute_node_transforms(&child, world, pose_rotations, out);
+    }
+}
+
+fn collect_primitives(
+    node: &gltf::Node<'_>,
+    node_world: &HashMap<usize, Mat4>,
+    buffers: &[Vec<u8>],
+    default_mat_idx: usize,
+    out: &mut Vec<LoadedPrimitive>,
+) {
+    let world_tf = node_world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY);
+
+    // Build skinning matrices if this node has a skin.
+    let skin_mats: Option<Vec<Mat4>> = node.skin().map(|skin| {
+        let reader = skin.reader(|buf| buffers.get(buf.index()).map(Vec::as_slice));
+        let inv_binds: Vec<Mat4> = reader
+            .read_inverse_bind_matrices()
+            .map(|iter| iter.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_default();
+        let inv_mesh = world_tf.inverse();
+        skin.joints()
+            .enumerate()
+            .map(|(i, joint)| {
+                let j_world = node_world
+                    .get(&joint.index())
+                    .copied()
+                    .unwrap_or(Mat4::IDENTITY);
+                let ibm = inv_binds.get(i).copied().unwrap_or(Mat4::IDENTITY);
+                inv_mesh * j_world * ibm
+            })
+            .collect()
+    });
+
+    if let Some(mesh) = node.mesh() {
+        for prim in mesh.primitives() {
+            if prim.mode() != gltf::mesh::Mode::Triangles {
+                continue;
+            }
+            let reader = prim.reader(|buf| buffers.get(buf.index()).map(Vec::as_slice));
+            let Some(pos_iter) = reader.read_positions() else {
+                continue;
+            };
+            let mut positions: Vec<[f32; 3]> = pos_iter.collect();
+            if positions.is_empty() {
+                continue;
+            }
+
+            let indices: Vec<u32> = if let Some(idx_reader) = reader.read_indices() {
+                idx_reader.into_u32().collect()
+            } else {
+                (0..positions.len() as u32).collect()
+            };
+
+            let mut normals: Vec<[f32; 3]> = if let Some(n_iter) = reader.read_normals() {
+                n_iter.collect()
+            } else {
+                compute_flat_normals(&positions, &indices)
+            };
+
+            // Apply CPU skinning if present so posed skeletons deform properly.
+            if let Some(mats) = &skin_mats
+                && let (Some(joints_iter), Some(weights_iter)) =
+                    (reader.read_joints(0), reader.read_weights(0))
+            {
+                let joints: Vec<[u16; 4]> = joints_iter.into_u16().collect();
+                let weights: Vec<[f32; 4]> = weights_iter.into_f32().collect();
+                for (i, pos) in positions.iter_mut().enumerate() {
+                    let j = joints.get(i).copied().unwrap_or([0; 4]);
+                    let w = weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
+                    let skin_mat = mats.get(j[0] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[0]
+                        + mats.get(j[1] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[1]
+                        + mats.get(j[2] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[2]
+                        + mats.get(j[3] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[3];
+                    *pos = skin_mat.transform_point3(Vec3::from(*pos)).to_array();
+                    let normal_mat = Mat3::from_mat4(skin_mat).inverse().transpose();
+                    normals[i] = (normal_mat * Vec3::from(normals[i]))
+                        .normalize_or_zero()
+                        .to_array();
+                }
+            }
+
+            let uvs: Vec<[f32; 2]> = reader
+                .read_tex_coords(0)
+                .map(|iter| iter.into_f32().collect())
+                .unwrap_or_else(|| vec![[0.0, 0.0]; positions.len()]);
+
+            let colors: Vec<[f32; 4]> = reader
+                .read_colors(0)
+                .map(|iter| iter.into_rgba_f32().collect())
+                .unwrap_or_else(|| vec![[1.0, 1.0, 1.0, 1.0]; positions.len()]);
+
+            let tangents: Vec<[f32; 4]> = reader
+                .read_tangents()
+                .map(|iter| iter.collect())
+                .unwrap_or_else(|| vec![[1.0, 0.0, 0.0, 1.0]; positions.len()]);
+
+            let mut min = Vec3::INFINITY;
+            let mut max = Vec3::NEG_INFINITY;
+            for &p in &positions {
+                let v = Vec3::from(p);
+                min = min.min(v);
+                max = max.max(v);
+            }
+            let local_aabb = Aabb::from_min_max(min, max);
+            let submesh_index = out.len();
+            let material_index = prim.material().index().unwrap_or(default_mat_idx);
+
+            out.push(LoadedPrimitive {
+                positions,
+                normals,
+                uvs,
+                colors,
+                tangents,
+                indices,
+                transform: world_tf,
+                local_aabb,
+                material_index,
+                submesh_index,
+            });
+        }
+    }
+
+    for child in node.children() {
+        collect_primitives(&child, node_world, buffers, default_mat_idx, out);
+    }
+}
+
+fn compute_flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]> {
+    let mut normals = vec![[0.0, 1.0, 0.0]; positions.len()];
+    for tri in indices.chunks_exact(3) {
+        let a = Vec3::from(positions[tri[0] as usize]);
+        let b = Vec3::from(positions[tri[1] as usize]);
+        let c = Vec3::from(positions[tri[2] as usize]);
+        let n = (b - a).cross(c - a).normalize_or_zero().to_array();
+        normals[tri[0] as usize] = n;
+        normals[tri[1] as usize] = n;
+        normals[tri[2] as usize] = n;
+    }
+    normals
+}
+
+fn measure_primitives(
+    primitives: &[LoadedPrimitive],
+    selected_parts: &[usize],
+) -> (Option<ModelBounds>, ModelPoints) {
+    let filtered: Vec<&LoadedPrimitive> = primitives
+        .iter()
+        .filter(|p| selected_parts.is_empty() || selected_parts.contains(&p.submesh_index))
+        .collect();
+
+    let bounds = bounding_sphere(filtered.iter().map(|p| (p.local_aabb, p.transform)))
+        .map(|(center, radius)| ModelBounds { center, radius });
+
+    let mut points = Vec::new();
+    for prim in filtered {
+        points.reserve(prim.positions.len());
+        for &p in &prim.positions {
+            points.push(prim.transform.transform_point3(Vec3::from(p)));
+        }
+    }
+
+    (bounds, ModelPoints(points))
 }
 
 /// Centre and radius of a sphere enclosing all the given local-space boxes
 /// after transforming each one, or `None` if there are no boxes.
-fn bounding_sphere(boxes: impl IntoIterator<Item = (Aabb, Affine3A)>) -> Option<(Vec3, f32)> {
+pub fn bounding_sphere(boxes: impl IntoIterator<Item = (Aabb, Mat4)>) -> Option<(Vec3, f32)> {
     let mut min = Vec3::INFINITY;
     let mut max = Vec3::NEG_INFINITY;
     for (aabb, transform) in boxes {
-        let (center, half) = (Vec3::from(aabb.center), Vec3::from(aabb.half_extents));
+        let (center, half) = (aabb.center, aabb.half_extents);
         for i in 0..8 {
             let sign = Vec3::new(
                 if i & 1 == 0 { -1.0 } else { 1.0 },
@@ -285,7 +602,6 @@ fn bounding_sphere(boxes: impl IntoIterator<Item = (Aabb, Affine3A)>) -> Option<
             max = max.max(corner);
         }
     }
-    // Still infinite only if there were no boxes.
     min.is_finite()
         .then(|| ((min + max) / 2.0, ((max - min).length() / 2.0).max(1e-3)))
 }
@@ -305,15 +621,15 @@ mod tests {
 
     #[test]
     fn single_box_at_origin() {
-        let (center, radius) = bounding_sphere([(unit_box(), Affine3A::IDENTITY)]).unwrap();
+        let (center, radius) = bounding_sphere([(unit_box(), Mat4::IDENTITY)]).unwrap();
         assert!(center.abs_diff_eq(Vec3::ZERO, 1e-6));
         assert!((radius - 3f32.sqrt()).abs() < 1e-6);
     }
 
     #[test]
     fn applies_transforms_and_merges_boxes() {
-        let left = Affine3A::from_translation(Vec3::new(-4.0, 0.0, 0.0));
-        let right = Affine3A::from_scale_rotation_translation(
+        let left = Mat4::from_translation(Vec3::new(-4.0, 0.0, 0.0));
+        let right = Mat4::from_scale_rotation_translation(
             Vec3::splat(2.0),
             Quat::IDENTITY,
             Vec3::new(10.0, 0.0, 0.0),
@@ -321,74 +637,5 @@ mod tests {
         let (center, _) = bounding_sphere([(unit_box(), left), (unit_box(), right)]).unwrap();
         // x spans -5..12, y and z span -2..2.
         assert!(center.abs_diff_eq(Vec3::new(3.5, 0.0, 0.0), 1e-6));
-    }
-
-    #[test]
-    fn reloads_scene_and_clears_bounds_when_gltf_is_modified() {
-        let mut app = App::new();
-        app.add_plugins((MinimalPlugins, AssetPlugin::default()))
-            .init_asset::<Gltf>()
-            .init_asset::<WorldAsset>()
-            .add_systems(Update, reload_model);
-
-        let scene_a = app
-            .world()
-            .resource::<Assets<WorldAsset>>()
-            .reserve_handle();
-        let scene_b = app
-            .world()
-            .resource::<Assets<WorldAsset>>()
-            .reserve_handle();
-
-        let gltf_handle = app.world_mut().resource_mut::<Assets<Gltf>>().add(Gltf {
-            scenes: vec![scene_a.clone()],
-            named_scenes: Default::default(),
-            meshes: vec![],
-            named_meshes: Default::default(),
-            materials: vec![],
-            named_materials: Default::default(),
-            nodes: vec![],
-            named_nodes: Default::default(),
-            skins: vec![],
-            named_skins: Default::default(),
-            default_scene: Some(scene_a),
-            animations: vec![],
-            named_animations: Default::default(),
-            source: None,
-        });
-
-        let pivot = app.world_mut().spawn(Pivot).id();
-        let old_model = app
-            .world_mut()
-            .spawn((Model, ChildOf(pivot)))
-            .id();
-        app.insert_resource(ModelHandle(gltf_handle.clone()))
-            .insert_resource(ModelBounds {
-                center: Vec3::ZERO,
-                radius: 1.0,
-            })
-            .insert_resource(ModelAssetsLoaded);
-
-        // Update the Gltf asset to point to scene_b and emit AssetEvent::Modified.
-        app.world_mut()
-            .resource_mut::<Assets<Gltf>>()
-            .get_mut(&gltf_handle)
-            .unwrap()
-            .default_scene = Some(scene_b.clone());
-        app.world_mut().write_message(AssetEvent::Modified {
-            id: gltf_handle.id(),
-        });
-
-        app.update();
-
-        assert!(app.world().get_entity(old_model).is_err());
-        assert!(!app.world().contains_resource::<ModelBounds>());
-        assert!(!app.world().contains_resource::<ModelAssetsLoaded>());
-
-        let mut models = app
-            .world_mut()
-            .query_filtered::<&WorldAssetRoot, With<Model>>();
-        let root = models.single(app.world()).unwrap();
-        assert_eq!(root.0, scene_b);
     }
 }
