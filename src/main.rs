@@ -7,6 +7,7 @@ mod camera;
 mod cli;
 mod controls;
 mod lighting;
+mod metadata;
 mod model;
 mod normals;
 mod render;
@@ -108,6 +109,7 @@ fn main() -> AppExit {
 
     app.add_plugins((
         model::ModelPlugin { file: model_file },
+        metadata::MetadataPlugin,
         camera::CameraPlugin,
         lighting::LightingPlugin,
         controls::ControlsPlugin,

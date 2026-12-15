@@ -149,6 +149,9 @@ fn reload_model(
     commands.remove_resource::<ModelBounds>();
     commands.remove_resource::<ModelPoints>();
     commands.remove_resource::<ModelAssetsLoaded>();
+    commands.remove_resource::<crate::metadata::ModelMetadata>();
+    commands.remove_resource::<crate::metadata::SubmeshEntities>();
+    commands.insert_resource(crate::metadata::SelectedPart(None));
 }
 
 /// Marks [`ModelAssetsLoaded`] once the glTF and all of its recursive
@@ -182,8 +185,24 @@ fn measure_model(
     children: Query<&Children>,
     meshes: Query<(&Aabb, &GlobalTransform, Option<&Mesh3d>)>,
     mesh_assets: Option<Res<Assets<Mesh>>>,
+    options: Option<Res<crate::cli::CliOptions>>,
+    metadata: Option<Res<crate::metadata::ModelMetadata>>,
+    assets_loaded: Option<Res<ModelAssetsLoaded>>,
 ) {
     let model = model.into_inner();
+    let part_filter = options.as_ref().and_then(|o| o.part.as_deref());
+    if part_filter.is_some() && metadata.is_none() && assets_loaded.is_none() {
+        return;
+    }
+    let matching_indices = part_filter.and_then(|part_name| {
+        metadata.as_ref().map(|meta| {
+            let indices = crate::metadata::matching_submesh_indices(&meta.0, part_name);
+            if indices.is_empty() {
+                warn!("part '{part_name}' not found in metadata; framing full model");
+            }
+            indices
+        })
+    });
 
     // Measure in pivot space so that rotating the model before it finished
     // loading doesn't skew the centring.
@@ -191,7 +210,13 @@ fn measure_model(
     let entries: Vec<(Aabb, Affine3A, Option<Handle<Mesh>>)> = children
         .iter_descendants(model)
         .filter_map(|entity| meshes.get(entity).ok())
-        .map(|(aabb, transform, mesh3d)| {
+        .enumerate()
+        .filter(|(idx, _)| {
+            matching_indices
+                .as_ref()
+                .is_none_or(|set| set.is_empty() || set.contains(idx))
+        })
+        .map(|(_, (aabb, transform, mesh3d))| {
             (
                 *aabb,
                 to_pivot * transform.affine(),

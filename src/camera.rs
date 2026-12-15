@@ -784,6 +784,9 @@ mod tests {
             target: None,
             zoom: None,
             msaa: None,
+            part: None,
+            helpers: false,
+            list_parts: false,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         })
@@ -848,6 +851,9 @@ mod tests {
             target: None,
             zoom: None,
             msaa: None,
+            part: None,
+            helpers: false,
+            list_parts: false,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         };
@@ -985,6 +991,9 @@ mod tests {
             target: None,
             zoom: None,
             msaa: Some(Msaa::Sample8),
+            part: None,
+            helpers: false,
+            list_parts: false,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         })

@@ -199,6 +199,9 @@ pub struct CliOptions {
     pub target: Option<Vec3>,
     pub zoom: Option<f32>,
     pub msaa: Option<Msaa>,
+    pub part: Option<String>,
+    pub helpers: bool,
+    pub list_parts: bool,
     pub ktx2: Ktx2Options,
     pub passes: Vec<RenderPass>,
 }
@@ -327,6 +330,18 @@ struct CliArgs {
     #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = parse_target)]
     target: Option<Vec3>,
 
+    /// Frame and highlight a named submesh/part from embedded `extras.ulam` metadata.
+    #[arg(long, value_name = "NAME")]
+    part: Option<String>,
+
+    /// Draw bounding-box and coordinate-axis visualisation helpers (press H in interactive mode to toggle).
+    #[arg(long)]
+    helpers: bool,
+
+    /// Print embedded `extras.ulam` metadata and part names, then exit.
+    #[arg(long)]
+    list_parts: bool,
+
     /// Initial zoom magnification factor (accepts math expressions like 2.5); > 1 zooms in.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_zoom)]
     zoom: Option<f32>,
@@ -424,6 +439,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         target: parsed.target,
         zoom: parsed.zoom,
         msaa: parsed.msaa,
+        part: parsed.part,
+        helpers: parsed.helpers,
+        list_parts: parsed.list_parts,
         ktx2: Ktx2Options {
             format: parsed.ktx2_format,
             zstd: parsed.zstd,

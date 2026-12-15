@@ -1364,6 +1364,9 @@ mod tests {
                 target: None,
                 zoom: None,
                 msaa: None,
+                part: None,
+                helpers: false,
+                list_parts: false,
                 ktx2: Ktx2Options::default(),
                 passes: vec![RenderPass {
                     view: ViewAngle::default(),
