@@ -73,19 +73,20 @@ glbviewer --view -30,45 path/to/model.glb
 
 ### Controls
 
-| Input                              | Action                                  |
-| ---------------------------------- | --------------------------------------- |
-| Left-drag left/right               | Spin the model around the vertical axis |
-| Left-drag up/down                  | Tilt the model towards/away from you    |
-| Scroll wheel / two-finger scroll   | Zoom in and out                         |
-| Backspace                          | Reset the zoom                          |
-| T                                  | Toggle turntable / orbital view control |
-| U                                  | Toggle UV test/debug grid mode          |
-| N                                  | Toggle world-space surface normals mode |
-| Y                                  | Toggle world-space Y height mode        |
-| A                                  | Toggle unlit albedo (base color) mode   |
-| S                                  | Toggle directional sun shadow pass mode |
-| Esc                                | Close the window                        |
+| Input                                      | Action                                  |
+| ------------------------------------------ | --------------------------------------- |
+| Left-drag left/right                       | Spin the model around the vertical axis |
+| Left-drag up/down                          | Tilt the model towards/away from you    |
+| Right-drag / Middle-drag / Shift+Left-drag | Pan the view                            |
+| Scroll wheel / two-finger scroll           | Zoom in and out                         |
+| Backspace                                  | Reset the zoom                          |
+| T                                          | Toggle turntable / orbital view control |
+| U                                          | Toggle UV test/debug grid mode          |
+| N                                          | Toggle world-space surface normals mode |
+| Y                                          | Toggle world-space Y height mode        |
+| A                                          | Toggle unlit albedo (base color) mode   |
+| S                                          | Toggle directional sun shadow pass mode |
+| Esc                                        | Close the window                        |
 
 Only the first scene in the file (`Scene0`) is shown.
 

@@ -3,14 +3,16 @@
 use std::f32::consts::FRAC_PI_2;
 
 use bevy::{
+    camera::ScalingMode,
     input::mouse::{AccumulatedMouseMotion, MouseScrollUnit, MouseWheel},
     pbr::wireframe::WireframeConfig,
     prelude::*,
+    window::PrimaryWindow,
 };
 
 use crate::{
     camera::{self, Zoom},
-    cli::{CliOptions, RenderMode, ViewControl},
+    cli::{CliOptions, RenderMode, RenderSize, ViewControl},
     model::ModelBounds,
 };
 
@@ -30,12 +32,14 @@ impl Plugin for ControlsPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<ViewControl>()
             .init_resource::<TurntableAngles>()
+            .init_resource::<PanOffset>()
             .add_systems(Startup, init_controls)
             .add_systems(
                 Update,
                 (
                     toggle_view_control,
                     orbit_camera.after(toggle_view_control),
+                    pan_camera.after(toggle_view_control),
                     zoom_view.before(camera::apply_zoom),
                     toggle_render_mode,
                     toggle_wireframe,
@@ -84,22 +88,82 @@ fn init_controls(
         .clamp(-FRAC_PI_2, FRAC_PI_2);
 }
 
-/// Left-drag orbits the camera around the origin using the active [`ViewControl`] mode:
+/// World-space offset applied to the camera and orbit target by panning.
+#[derive(Resource, Debug, Default, Clone, Copy, PartialEq)]
+struct PanOffset(Vec3);
+
+fn orbit_target(
+    options: Option<&CliOptions>,
+    bounds: Option<&ModelBounds>,
+    pan: PanOffset,
+) -> Vec3 {
+    let base = options
+        .and_then(|o| o.target)
+        .unwrap_or_else(|| bounds.map_or(Vec3::ZERO, |bounds| bounds.center));
+    base + pan.0
+}
+
+fn shift_pressed(keys: &ButtonInput<KeyCode>) -> bool {
+    keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight)
+}
+
+fn is_panning(buttons: &ButtonInput<MouseButton>, keys: &ButtonInput<KeyCode>) -> bool {
+    buttons.pressed(MouseButton::Right)
+        || buttons.pressed(MouseButton::Middle)
+        || (buttons.pressed(MouseButton::Left) && shift_pressed(keys))
+}
+
+fn world_height_at_target(
+    projection: &Projection,
+    distance: f32,
+    viewport_size: Vec2,
+) -> Option<f32> {
+    if viewport_size.x <= 0.0 || viewport_size.y <= 0.0 {
+        return None;
+    }
+    match projection {
+        Projection::Perspective(perspective) => {
+            Some(2.0 * distance * (perspective.fov / 2.0).tan())
+        }
+        Projection::Orthographic(orthographic) => {
+            let aspect = viewport_size.x / viewport_size.y;
+            let base_height = match orthographic.scaling_mode {
+                ScalingMode::AutoMin {
+                    min_width,
+                    min_height,
+                } => min_height.max(min_width / aspect),
+                ScalingMode::Fixed { height, .. } => height,
+                ScalingMode::WindowSize => viewport_size.y,
+                _ => orthographic.area.height(),
+            };
+            Some(base_height * orthographic.scale)
+        }
+        _ => None,
+    }
+}
+
+/// Left-drag orbits the camera around the target using the active [`ViewControl`] mode:
 /// - Turntable (default): horizontal motion orbits around the world vertical
 ///   axis (yaw) and vertical motion tilts around the camera's horizontal axis
 ///   (pitch, clamped to ±90°), keeping the horizon level without roll.
 /// - Orbital: both horizontal and vertical motion orbit around the camera's
 ///   local Y and X axes relative to the current orientation.
+#[allow(clippy::too_many_arguments)]
 fn orbit_camera(
     buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
     motion: Res<AccumulatedMouseMotion>,
     view_control: Res<ViewControl>,
     bounds: Option<Res<ModelBounds>>,
     options: Option<Res<crate::cli::CliOptions>>,
+    pan: Res<PanOffset>,
     mut turntable: ResMut<TurntableAngles>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
-    if !buttons.pressed(MouseButton::Left) || motion.delta == Vec2::ZERO {
+    if !buttons.pressed(MouseButton::Left)
+        || is_panning(&buttons, &keys)
+        || motion.delta == Vec2::ZERO
+    {
         return;
     }
     let delta = motion.delta * ROTATE_SPEED;
@@ -113,13 +177,48 @@ fn orbit_camera(
             camera.rotation * Quat::from_rotation_x(-delta.y) * Quat::from_rotation_y(-delta.x)
         }
     };
-    let target = options
-        .as_deref()
-        .and_then(|o| o.target)
-        .unwrap_or_else(|| bounds.map_or(Vec3::ZERO, |bounds| bounds.center));
+    let target = orbit_target(options.as_deref(), bounds.as_deref(), *pan);
     let distance = (camera.translation - target).length();
     camera.rotation = rotation;
     camera.translation = target + rotation * Vec3::new(0.0, 0.0, distance);
+}
+
+/// Right-drag, middle-drag, or Shift+left-drag pans the camera and orbit target
+/// across the camera's view plane.
+#[allow(clippy::too_many_arguments)]
+fn pan_camera(
+    buttons: Res<ButtonInput<MouseButton>>,
+    keys: Res<ButtonInput<KeyCode>>,
+    motion: Res<AccumulatedMouseMotion>,
+    bounds: Option<Res<ModelBounds>>,
+    options: Option<Res<CliOptions>>,
+    window: Option<Single<&Window, With<PrimaryWindow>>>,
+    mut pan: ResMut<PanOffset>,
+    mut camera: Single<(&mut Transform, &Projection), With<Camera3d>>,
+) {
+    if !is_panning(&buttons, &keys) || motion.delta == Vec2::ZERO {
+        return;
+    }
+    let viewport_size = window.as_ref().map_or_else(
+        || {
+            let size = options
+                .as_deref()
+                .map_or_else(RenderSize::default, |o| o.size);
+            Vec2::new(size.width as f32, size.height as f32)
+        },
+        |w| w.size(),
+    );
+    let (transform, projection) = &mut *camera;
+    let target = orbit_target(options.as_deref(), bounds.as_deref(), *pan);
+    let distance = (transform.translation - target).length();
+    let Some(world_height) = world_height_at_target(projection, distance, viewport_size) else {
+        return;
+    };
+    let world_per_pixel = world_height / viewport_size.y;
+    let delta = (-transform.right() * motion.delta.x + transform.up() * motion.delta.y)
+        * world_per_pixel;
+    transform.translation += delta;
+    pan.0 += delta;
 }
 
 /// Scrolling up zooms in and scrolling down zooms out; Backspace resets the
@@ -187,6 +286,7 @@ fn toggle_view_control(
     keys: Res<ButtonInput<KeyCode>>,
     bounds: Option<Res<ModelBounds>>,
     options: Option<Res<crate::cli::CliOptions>>,
+    pan: Res<PanOffset>,
     mut view_control: ResMut<ViewControl>,
     mut turntable: ResMut<TurntableAngles>,
     mut camera: Option<Single<&mut Transform, With<Camera3d>>>,
@@ -200,10 +300,7 @@ fn toggle_view_control(
             if let Some(camera) = camera.as_deref_mut() {
                 *turntable = TurntableAngles::from_rotation(camera.rotation);
                 let rotation = turntable.rotation();
-                let target = options
-                    .as_deref()
-                    .and_then(|o| o.target)
-                    .unwrap_or_else(|| bounds.map_or(Vec3::ZERO, |bounds| bounds.center));
+                let target = orbit_target(options.as_deref(), bounds.as_deref(), *pan);
                 let distance = (camera.translation - target).length();
                 camera.rotation = rotation;
                 camera.translation = target + rotation * Vec3::new(0.0, 0.0, distance);
@@ -454,8 +551,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn ortho_wheel_zooms_and_backspace_resets() {
+    fn ortho_app() -> App {
         use crate::cli::{ModelPath, RenderSize, ViewAngle};
 
         let mut app = App::new();
@@ -489,6 +585,12 @@ mod tests {
             ControlsPlugin,
         ));
         app.update();
+        app
+    }
+
+    #[test]
+    fn ortho_wheel_zooms_and_backspace_resets() {
+        let mut app = ortho_app();
 
         let ortho_scale = |app: &mut App| -> f32 {
             let mut camera = app
@@ -533,5 +635,98 @@ mod tests {
         });
         app.update();
         assert_eq!(app.should_exit(), Some(AppExit::Success));
+    }
+
+    fn drag_button(app: &mut App, button: MouseButton, delta: Vec2) {
+        app.world_mut().write_message(MouseButtonInput {
+            button,
+            state: ButtonState::Pressed,
+            window: Entity::PLACEHOLDER,
+        });
+        app.world_mut().write_message(MouseMotion { delta });
+        app.update();
+        app.world_mut().write_message(MouseButtonInput {
+            button,
+            state: ButtonState::Released,
+            window: Entity::PLACEHOLDER,
+        });
+        app.update();
+    }
+
+    fn camera_translation(app: &mut App) -> Vec3 {
+        let mut query = app.world_mut().query_filtered::<&Transform, With<Camera3d>>();
+        query.single(app.world()).unwrap().translation
+    }
+
+    #[test]
+    fn right_and_middle_drag_pan_view_and_shift_orbit_target() {
+        let mut app = app();
+        let initial_pos = camera_translation(&mut app);
+        let initial_rot = camera_rotation(&mut app);
+
+        // Drag right by 100 px with right mouse button: camera moves left (-X).
+        drag_button(&mut app, MouseButton::Right, Vec2::new(100.0, 0.0));
+        let after_right = camera_translation(&mut app);
+        assert!(after_right.x < initial_pos.x - 0.1);
+        assert!((after_right.y - initial_pos.y).abs() < 1e-5);
+        assert!((after_right.z - initial_pos.z).abs() < 1e-5);
+        assert_eq!(camera_rotation(&mut app), initial_rot);
+
+        // Drag down by 100 px with middle mouse button: camera moves up (+Y).
+        drag_button(&mut app, MouseButton::Middle, Vec2::new(0.0, 100.0));
+        let after_middle = camera_translation(&mut app);
+        assert!((after_middle.x - after_right.x).abs() < 1e-5);
+        assert!(after_middle.y > after_right.y + 0.1);
+        assert!((after_middle.z - after_right.z).abs() < 1e-5);
+
+        let pan = app.world().resource::<PanOffset>().0;
+        assert!((pan - (after_middle - initial_pos)).length() < 1e-5);
+
+        // Orbiting afterwards rotates around the panned target, keeping distance constant.
+        let dist_before = (after_middle - pan).length();
+        drag_left(&mut app, Vec2::new(FRAC_PI_2 / ROTATE_SPEED, 0.0));
+        let after_orbit = camera_translation(&mut app);
+        let dist_after = (after_orbit - pan).length();
+        assert!((dist_after - dist_before).abs() < 1e-4);
+        assert!((after_orbit.y - pan.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn shift_left_drag_pans_without_orbiting() {
+        let mut app = app();
+        let initial_pos = camera_translation(&mut app);
+        let initial_rot = camera_rotation(&mut app);
+
+        app.world_mut().write_message(KeyboardInput {
+            key_code: KeyCode::ShiftLeft,
+            logical_key: Key::Shift,
+            state: ButtonState::Pressed,
+            text: None,
+            repeat: false,
+            window: Entity::PLACEHOLDER,
+        });
+        drag_button(&mut app, MouseButton::Left, Vec2::new(50.0, -50.0));
+
+        let pos = camera_translation(&mut app);
+        assert!(pos.x < initial_pos.x - 0.05);
+        assert!(pos.y < initial_pos.y - 0.05);
+        assert_eq!(camera_rotation(&mut app), initial_rot);
+    }
+
+    #[test]
+    fn ortho_pan_scales_with_zoom() {
+        let mut app = ortho_app();
+
+        let pos0 = camera_translation(&mut app);
+        drag_button(&mut app, MouseButton::Right, Vec2::new(100.0, 0.0));
+        let step_unzoomed = (camera_translation(&mut app) - pos0).length();
+
+        scroll(&mut app, MouseScrollUnit::Line, 1.0);
+        app.update();
+        let pos1 = camera_translation(&mut app);
+        drag_button(&mut app, MouseButton::Right, Vec2::new(100.0, 0.0));
+        let step_zoomed = (camera_translation(&mut app) - pos1).length();
+
+        assert!((step_zoomed - step_unzoomed / ZOOM_PER_LINE).abs() < 1e-4);
     }
 }
