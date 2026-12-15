@@ -280,10 +280,11 @@ fn prepare_capture_pass(
                 center_offset_px: fit.center_offset_px,
             });
         } else {
+            camera::reset_projection_zoom(projection);
             // Tight projected fit; falls back to the bounding-sphere fit
-            // when `--scale` is set or there are no usable points. Empty
-            // borders left by the silhouette are trimmed on save.
-            if let Some(pts) = points.as_ref() {
+            // when `--scale` or `--target` is set, or there are no usable points.
+            // Empty borders left by the silhouette are trimmed on save.
+            if let Some(pts) = points.as_ref().filter(|_| options.target.is_none()) {
                 camera::frame_camera_tight_fit(
                     &bounds,
                     &pts.0,
@@ -303,6 +304,13 @@ fn prepare_capture_pass(
                     options.scale,
                 );
             }
+            camera::apply_target_and_zoom(
+                &bounds,
+                transform,
+                projection,
+                options.target,
+                options.zoom,
+            );
             if let Some(target) = targets.for_mode(pass.mode) {
                 **render_target = RenderTarget::Image(target.into());
             }
@@ -1353,6 +1361,8 @@ mod tests {
                 sheet: false,
                 ortho: false,
                 scale: None,
+                target: None,
+                zoom: None,
                 msaa: None,
                 ktx2: Ktx2Options::default(),
                 passes: vec![RenderPass {

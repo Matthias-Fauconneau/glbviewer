@@ -111,6 +111,8 @@ mod tests {
             sheet: false,
             ortho: false,
             scale: None,
+            target: None,
+            zoom: None,
             msaa: None,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),

@@ -95,6 +95,7 @@ fn orbit_camera(
     motion: Res<AccumulatedMouseMotion>,
     view_control: Res<ViewControl>,
     bounds: Option<Res<ModelBounds>>,
+    options: Option<Res<crate::cli::CliOptions>>,
     mut turntable: ResMut<TurntableAngles>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
 ) {
@@ -112,7 +113,10 @@ fn orbit_camera(
             camera.rotation * Quat::from_rotation_x(-delta.y) * Quat::from_rotation_y(-delta.x)
         }
     };
-    let target = bounds.map_or(Vec3::ZERO, |bounds| bounds.center);
+    let target = options
+        .as_deref()
+        .and_then(|o| o.target)
+        .unwrap_or_else(|| bounds.map_or(Vec3::ZERO, |bounds| bounds.center));
     let distance = (camera.translation - target).length();
     camera.rotation = rotation;
     camera.translation = target + rotation * Vec3::new(0.0, 0.0, distance);
@@ -182,6 +186,7 @@ fn close_on_escape(keys: Res<ButtonInput<KeyCode>>, mut exit: MessageWriter<AppE
 fn toggle_view_control(
     keys: Res<ButtonInput<KeyCode>>,
     bounds: Option<Res<ModelBounds>>,
+    options: Option<Res<crate::cli::CliOptions>>,
     mut view_control: ResMut<ViewControl>,
     mut turntable: ResMut<TurntableAngles>,
     mut camera: Option<Single<&mut Transform, With<Camera3d>>>,
@@ -195,7 +200,10 @@ fn toggle_view_control(
             if let Some(camera) = camera.as_deref_mut() {
                 *turntable = TurntableAngles::from_rotation(camera.rotation);
                 let rotation = turntable.rotation();
-                let target = bounds.map_or(Vec3::ZERO, |bounds| bounds.center);
+                let target = options
+                    .as_deref()
+                    .and_then(|o| o.target)
+                    .unwrap_or_else(|| bounds.map_or(Vec3::ZERO, |bounds| bounds.center));
                 let distance = (camera.translation - target).length();
                 camera.rotation = rotation;
                 camera.translation = target + rotation * Vec3::new(0.0, 0.0, distance);
@@ -468,6 +476,8 @@ mod tests {
             sheet: false,
             ortho: true,
             scale: None,
+            target: None,
+            zoom: None,
             msaa: None,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),

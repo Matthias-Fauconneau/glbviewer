@@ -1,6 +1,6 @@
 //! Command-line argument handling.
 
-use bevy::prelude::{Msaa, Quat, Resource};
+use bevy::prelude::{Msaa, Quat, Resource, Vec3};
 use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 use std::{collections::HashSet, ffi::OsString, fmt, io, path::{Path, PathBuf}};
 
@@ -196,6 +196,8 @@ pub struct CliOptions {
     pub sheet: bool,
     pub ortho: bool,
     pub scale: Option<f32>,
+    pub target: Option<Vec3>,
+    pub zoom: Option<f32>,
     pub msaa: Option<Msaa>,
     pub ktx2: Ktx2Options,
     pub passes: Vec<RenderPass>,
@@ -321,6 +323,14 @@ struct CliArgs {
     #[arg(long, allow_hyphen_values = true, value_parser = parse_scale)]
     scale: Option<f32>,
 
+    /// World-space focus point as X,Y,Z (supports math expressions); defaults to the model center.
+    #[arg(long, value_name = "X,Y,Z", allow_hyphen_values = true, value_parser = parse_target)]
+    target: Option<Vec3>,
+
+    /// Initial zoom magnification factor (accepts math expressions like 2.5); > 1 zooms in.
+    #[arg(long, allow_hyphen_values = true, value_parser = parse_zoom)]
+    zoom: Option<f32>,
+
     /// MSAA sample count (1, 2, 4, or 8); defaults to 1 for albedo, normals, and world-y, 4 otherwise.
     #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa)]
     msaa: Option<Msaa>,
@@ -411,6 +421,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         sheet: parsed.sheet,
         ortho: parsed.ortho,
         scale: parsed.scale,
+        target: parsed.target,
+        zoom: parsed.zoom,
         msaa: parsed.msaa,
         ktx2: Ktx2Options {
             format: parsed.ktx2_format,
@@ -679,10 +691,35 @@ fn parse_resolution(value: &str) -> Result<u32, String> {
 }
 
 fn parse_scale(value: &str) -> Result<f32, String> {
-    let parsed = fasteval::ez_eval(value, &mut fasteval::EmptyNamespace).map_err(|_| format!("invalid scale '{value}'"))? as f32;
+    parse_positive_f32(value, "scale")
+}
+
+fn parse_zoom(value: &str) -> Result<f32, String> {
+    parse_positive_f32(value, "zoom")
+}
+
+fn parse_positive_f32(value: &str, name: &str) -> Result<f32, String> {
+    let parsed = fasteval::ez_eval(value, &mut fasteval::EmptyNamespace)
+        .map_err(|_| format!("invalid {name} '{value}'"))? as f32;
     (parsed.is_finite() && parsed > 0.0)
         .then_some(parsed)
-        .ok_or_else(|| format!("scale must be positive and finite: '{value}'"))
+        .ok_or_else(|| format!("{name} must be positive and finite: '{value}'"))
+}
+
+fn parse_target(value: &str) -> Result<Vec3, String> {
+    let parts: Vec<&str> = value.split(',').collect();
+    if parts.len() != 3 {
+        return Err(format!("invalid target '{value}', expected X,Y,Z"));
+    }
+    let eval_coord = |part: &str| -> Result<f32, String> {
+        let parsed = fasteval::ez_eval(part.trim(), &mut fasteval::EmptyNamespace)
+            .map_err(|_| format!("invalid target coordinate '{part}' in '{value}'"))? as f32;
+        parsed
+            .is_finite()
+            .then_some(parsed)
+            .ok_or_else(|| format!("target coordinate must be finite: '{part}'"))
+    };
+    Ok(Vec3::new(eval_coord(parts[0])?, eval_coord(parts[1])?, eval_coord(parts[2])?))
 }
 
 fn parse_msaa(value: &str) -> Result<Msaa, String> {

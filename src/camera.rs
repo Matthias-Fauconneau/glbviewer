@@ -276,20 +276,65 @@ fn sync_camera_msaa(
     }
 }
 
-/// Moves the camera along +Z from the model's centre until the model fits the
-/// unzoomed view, or uses `--scale` directly when specified (disabling autofit).
+/// Moves the camera along +Z from the model's centre (or `--target`) until the
+/// model fits the unzoomed view, or uses `--scale` directly when specified, and
+/// applies `--zoom` if provided.
 pub fn frame_model(
     bounds: Res<ModelBounds>,
     mut camera: Single<(&mut Transform, &mut Projection), With<Camera3d>>,
+    mut zoom: ResMut<Zoom>,
     options: Option<Res<CliOptions>>,
 ) {
     let size = options
         .as_deref()
         .map_or_else(RenderSize::default, |options| options.size);
     let scale = options.as_deref().and_then(|options| options.scale);
+    let target = options.as_deref().and_then(|options| options.target);
+    let initial_zoom = options.as_deref().and_then(|options| options.zoom);
     let (transform, projection) = &mut *camera;
     let rotation = transform.rotation;
     frame_camera_for_rotation(&bounds, transform, projection, rotation, size, scale);
+    if let Some(target_pos) = target {
+        transform.translation += target_pos - bounds.center;
+    }
+    if let Some(z) = initial_zoom {
+        zoom.0 = z.clamp(Zoom::MIN, Zoom::MAX);
+    }
+}
+
+/// Applies an optional `--target` offset (relative to `bounds.center`) and
+/// `--zoom` magnification to a framed camera.
+pub fn apply_target_and_zoom(
+    bounds: &ModelBounds,
+    transform: &mut Transform,
+    projection: &mut Projection,
+    target: Option<Vec3>,
+    zoom: Option<f32>,
+) {
+    if let Some(target_pos) = target {
+        transform.translation += target_pos - bounds.center;
+    }
+    if let Some(z) = zoom {
+        let z = z.clamp(Zoom::MIN, Zoom::MAX);
+        match projection {
+            Projection::Perspective(perspective) => {
+                perspective.fov = zoomed_fov(FOV, z);
+            }
+            Projection::Orthographic(orthographic) => {
+                orthographic.scale = 1.0 / z;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Resets projection zoom back to `1.0` before a fresh headless pass fit.
+pub fn reset_projection_zoom(projection: &mut Projection) {
+    match projection {
+        Projection::Perspective(perspective) => perspective.fov = FOV,
+        Projection::Orthographic(orthographic) => orthographic.scale = 1.0,
+        _ => {}
+    }
 }
 
 /// Positions and scales a camera looking at `bounds` from `rotation`.
@@ -736,6 +781,8 @@ mod tests {
             sheet: false,
             ortho: true,
             scale: None,
+            target: None,
+            zoom: None,
             msaa: None,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
@@ -798,6 +845,8 @@ mod tests {
             sheet: false,
             ortho,
             scale: Some(scale),
+            target: None,
+            zoom: None,
             msaa: None,
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
@@ -933,6 +982,8 @@ mod tests {
             sheet: false,
             ortho: false,
             scale: None,
+            target: None,
+            zoom: None,
             msaa: Some(Msaa::Sample8),
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
