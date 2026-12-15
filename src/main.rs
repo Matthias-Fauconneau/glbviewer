@@ -43,7 +43,7 @@ fn main() -> AppExit {
         }
     };
 
-    let save_render = options.output.is_some();
+    let save_render = options.output.is_some() || options.list_parts || options.list_joints;
     if save_render && std::env::var_os("XDG_RUNTIME_DIR").is_none() {
         // SAFETY: Called at the start of `main()` while the process is still
         // single-threaded, before `App::new()` or Bevy's thread pools start.

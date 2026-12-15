@@ -180,6 +180,12 @@ pub struct Ktx2Options {
     pub mipmap_filter: Ktx2MipmapFilter,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct JointPose {
+    pub joint: String,
+    pub rotation: Quat,
+}
+
 /// Parsed command-line options, independent of the argument parsing library.
 #[derive(Resource, Debug, Clone, PartialEq)]
 pub struct CliOptions {
@@ -203,6 +209,8 @@ pub struct CliOptions {
     pub parts: Vec<String>,
     pub helpers: bool,
     pub list_parts: bool,
+    pub list_joints: bool,
+    pub poses: Vec<JointPose>,
     pub ktx2: Ktx2Options,
     pub passes: Vec<RenderPass>,
 }
@@ -347,6 +355,14 @@ struct CliArgs {
     #[arg(long)]
     list_parts: bool,
 
+    /// Print skeleton joint names and hierarchy, then exit.
+    #[arg(long)]
+    list_joints: bool,
+
+    /// Rotate a named skeleton joint in degrees as JOINT=YAW,PITCH[,ROLL] (repeatable).
+    #[arg(long = "pose", value_name = "JOINT=YAW,PITCH[,ROLL]", allow_hyphen_values = true, value_parser = parse_joint_pose)]
+    pose: Vec<JointPose>,
+
     /// Initial zoom magnification factor (accepts math expressions like 2.5); > 1 zooms in.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_zoom)]
     zoom: Option<f32>,
@@ -448,6 +464,8 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         parts: parsed.part,
         helpers: parsed.helpers,
         list_parts: parsed.list_parts,
+        list_joints: parsed.list_joints,
+        poses: parsed.pose,
         ktx2: Ktx2Options {
             format: parsed.ktx2_format,
             zstd: parsed.zstd,
@@ -727,6 +745,37 @@ fn parse_fov(value: &str) -> Result<f32, String> {
     (deg < 180.0)
         .then_some(deg)
         .ok_or_else(|| format!("fov must be less than 180 degrees: '{value}'"))
+}
+
+fn parse_joint_pose(value: &str) -> Result<JointPose, String> {
+    let (joint, angles) = value
+        .split_once('=')
+        .ok_or_else(|| format!("invalid pose '{value}', expected JOINT=YAW,PITCH[,ROLL]"))?;
+    let joint = joint.trim();
+    if joint.is_empty() {
+        return Err(format!("invalid pose '{value}': empty joint name"));
+    }
+    let parts: Vec<&str> = angles.split(',').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(format!(
+            "invalid pose '{value}', expected JOINT=YAW,PITCH[,ROLL]"
+        ));
+    }
+    let eval_deg = |part: &str| -> Result<f32, String> {
+        let parsed = fasteval::ez_eval(part.trim(), &mut fasteval::EmptyNamespace)
+            .map_err(|_| format!("invalid pose angle '{part}' in '{value}'"))? as f32;
+        parsed
+            .is_finite()
+            .then_some(parsed.to_radians())
+            .ok_or_else(|| format!("pose angle must be finite: '{part}'"))
+    };
+    let yaw = eval_deg(parts[0])?;
+    let pitch = eval_deg(parts[1])?;
+    let roll = if parts.len() == 3 { eval_deg(parts[2])? } else { 0.0 };
+    Ok(JointPose {
+        joint: joint.to_string(),
+        rotation: Quat::from_euler(bevy::prelude::EulerRot::YXZ, yaw, pitch, roll),
+    })
 }
 
 fn parse_positive_f32(value: &str, name: &str) -> Result<f32, String> {

@@ -803,6 +803,8 @@ mod tests {
             parts: Vec::new(),
             helpers: false,
             list_parts: false,
+            list_joints: false,
+            poses: Vec::new(),
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         })
@@ -871,6 +873,8 @@ mod tests {
             parts: Vec::new(),
             helpers: false,
             list_parts: false,
+            list_joints: false,
+            poses: Vec::new(),
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         };
@@ -1012,6 +1016,8 @@ mod tests {
             parts: Vec::new(),
             helpers: false,
             list_parts: false,
+            list_joints: false,
+            poses: Vec::new(),
             ktx2: crate::cli::Ktx2Options::default(),
             passes: Vec::new(),
         })

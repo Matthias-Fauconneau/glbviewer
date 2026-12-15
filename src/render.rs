@@ -1370,6 +1370,8 @@ mod tests {
                 parts: Vec::new(),
                 helpers: false,
                 list_parts: false,
+                list_joints: false,
+                poses: Vec::new(),
                 ktx2: Ktx2Options::default(),
                 passes: vec![RenderPass {
                     view: ViewAngle::default(),

@@ -7,7 +7,7 @@ use bevy::{
     camera::primitives::Aabb,
     gltf::GltfExtras,
     math::Affine3A,
-    mesh::{Indices, VertexAttributeValues},
+    mesh::{Indices, VertexAttributeValues, skinning::SkinnedMesh},
     prelude::*,
     window::PrimaryWindow,
 };
@@ -31,6 +31,9 @@ impl Plugin for MetadataPlugin {
                 Update,
                 (
                     extract_metadata.run_if(not(resource_exists::<ModelMetadata>)),
+                    apply_joint_poses_and_list
+                        .run_if(resource_exists::<ModelAssetsLoaded>)
+                        .run_if(not(resource_exists::<JointPosesApplied>)),
                     pick_part_on_click,
                     handle_metadata_keys,
                     draw_helpers,
@@ -302,6 +305,89 @@ pub fn parse_ulam_metadata(node_name: Option<String>, raw_extras: &str) -> Optio
         parameters,
         submeshes,
     })
+}
+
+#[derive(Resource)]
+struct JointPosesApplied;
+
+fn apply_joint_poses_and_list(
+    mut commands: Commands,
+    model: Option<Single<Entity, With<Model>>>,
+    children: Query<&Children>,
+    skinned_query: Query<&SkinnedMesh>,
+    mut joint_query: Query<(Option<&Name>, &mut Transform, Option<&ChildOf>)>,
+    options: Option<Res<CliOptions>>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(model) = model else {
+        return;
+    };
+    let model = model.into_inner();
+    let mut joint_entities: Vec<Entity> = Vec::new();
+    for entity in children.iter_descendants(model) {
+        if let Ok(skinned) = skinned_query.get(entity) {
+            for &je in &skinned.joints {
+                if !joint_entities.contains(&je) {
+                    joint_entities.push(je);
+                }
+            }
+        }
+    }
+    if joint_entities.is_empty() {
+        if options.as_ref().is_some_and(|o| o.list_joints) {
+            println!("No skeleton joints found in this GLB.");
+            exit.write(AppExit::Success);
+        }
+        commands.insert_resource(JointPosesApplied);
+        return;
+    }
+
+    if options.as_ref().is_some_and(|o| o.list_joints) {
+        println!("Joints ({}):", joint_entities.len());
+        let names: Vec<String> = joint_entities
+            .iter()
+            .enumerate()
+            .map(|(idx, &je)| {
+                joint_query
+                    .get(je)
+                    .ok()
+                    .and_then(|(n, _, _)| n.map(|s| s.as_str().to_string()))
+                    .unwrap_or_else(|| format!("joint_{idx}"))
+            })
+            .collect();
+        for (idx, &je) in joint_entities.iter().enumerate() {
+            let parent_idx = joint_query
+                .get(je)
+                .ok()
+                .and_then(|(_, _, p)| p.and_then(|co| joint_entities.iter().position(|&e| e == co.parent())));
+            let parent_label = match parent_idx {
+                Some(pi) => format!("{} ({pi})", names[pi]),
+                None => "-".to_string(),
+            };
+            println!("  [{idx}] {} (parent: {parent_label})", names[idx]);
+        }
+        exit.write(AppExit::Success);
+    }
+
+    if let Some(opts) = options.as_ref().filter(|o| !o.poses.is_empty()) {
+        for pose in &opts.poses {
+            let target = pose.joint.to_ascii_lowercase();
+            let mut matched = false;
+            for &je in &joint_entities {
+                if let Ok((Some(name), mut transform, _)) = joint_query.get_mut(je)
+                    && name.as_str().to_ascii_lowercase() == target
+                {
+                    transform.rotation *= pose.rotation;
+                    matched = true;
+                }
+            }
+            if !matched {
+                warn!("--pose joint '{}' not found in skeleton", pose.joint);
+            }
+        }
+    }
+
+    commands.insert_resource(JointPosesApplied);
 }
 
 fn extract_metadata(
