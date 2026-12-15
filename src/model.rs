@@ -151,7 +151,7 @@ fn reload_model(
     commands.remove_resource::<ModelAssetsLoaded>();
     commands.remove_resource::<crate::metadata::ModelMetadata>();
     commands.remove_resource::<crate::metadata::SubmeshEntities>();
-    commands.insert_resource(crate::metadata::SelectedPart(None));
+    commands.insert_resource(crate::metadata::SelectedParts::default());
 }
 
 /// Marks [`ModelAssetsLoaded`] once the glTF and all of its recursive
@@ -190,19 +190,22 @@ fn measure_model(
     assets_loaded: Option<Res<ModelAssetsLoaded>>,
 ) {
     let model = model.into_inner();
-    let part_filter = options.as_ref().and_then(|o| o.part.as_deref());
-    if part_filter.is_some() && metadata.is_none() && assets_loaded.is_none() {
+    let part_filters = options
+        .as_ref()
+        .map(|o| o.parts.as_slice())
+        .unwrap_or(&[]);
+    if !part_filters.is_empty() && metadata.is_none() && assets_loaded.is_none() {
         return;
     }
-    let matching_indices = part_filter.and_then(|part_name| {
+    let matching_indices = (!part_filters.is_empty()).then(|| {
         metadata.as_ref().map(|meta| {
-            let indices = crate::metadata::matching_submesh_indices(&meta.0, part_name);
+            let indices = crate::metadata::matching_submesh_indices(&meta.0, part_filters);
             if indices.is_empty() {
-                warn!("part '{part_name}' not found in metadata; framing full model");
+                warn!("parts {:?} not found in metadata; framing full model", part_filters);
             }
             indices
         })
-    });
+    }).flatten();
 
     // Measure in pivot space so that rotating the model before it finished
     // loading doesn't skew the centring.

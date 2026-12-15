@@ -23,7 +23,7 @@ pub struct MetadataPlugin;
 
 impl Plugin for MetadataPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<SelectedPart>()
+        app.init_resource::<SelectedParts>()
             .init_resource::<ShowHelpers>()
             .init_resource::<ClickTracker>()
             .add_systems(Startup, init_helpers_from_cli)
@@ -105,9 +105,9 @@ pub struct ModelMetadata(pub UlamMetadata);
 #[derive(Resource, Debug, Clone, Default)]
 pub struct SubmeshEntities(pub Vec<Entity>);
 
-/// Currently picked / focused submesh index.
-#[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SelectedPart(pub Option<usize>);
+/// Currently picked / focused submesh indices.
+#[derive(Resource, Debug, Clone, Default, PartialEq, Eq)]
+pub struct SelectedParts(pub Vec<usize>);
 
 /// Whether bounding-box and coordinate-axis visualisation helpers are drawn.
 #[derive(Resource, Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -312,7 +312,7 @@ fn extract_metadata(
     extras_query: Query<(Option<&Name>, &GltfExtras)>,
     mesh_query: Query<(), With<Mesh3d>>,
     options: Option<Res<CliOptions>>,
-    mut selected: ResMut<SelectedPart>,
+    mut selected: ResMut<SelectedParts>,
     mut exit: MessageWriter<AppExit>,
 ) {
     let Some(model) = model else {
@@ -334,9 +334,14 @@ fn extract_metadata(
     }
 
     if let Some(meta) = parsed_meta {
-        if let Some(part_name) = options.as_ref().and_then(|o| o.part.as_deref()) {
-            let first_match = matching_submesh_indices(&meta, part_name).into_iter().next();
-            selected.0 = first_match;
+        if let Some(opts) = options.as_ref().filter(|o| !o.parts.is_empty()) {
+            let matching = matching_submesh_indices(&meta, &opts.parts);
+            selected.0 = meta
+                .submeshes
+                .iter()
+                .filter(|sm| matching.contains(&sm.index))
+                .map(|sm| sm.index)
+                .collect();
         }
         if options.as_ref().is_some_and(|o| o.list_parts) {
             print_metadata_summary(&meta);
@@ -350,14 +355,14 @@ fn extract_metadata(
     }
 }
 
-pub fn matching_submesh_indices(meta: &UlamMetadata, part_name: &str) -> HashSet<usize> {
-    let target = part_name.to_ascii_lowercase();
+pub fn matching_submesh_indices(meta: &UlamMetadata, part_names: &[String]) -> HashSet<usize> {
+    let targets: Vec<String> = part_names.iter().map(|p| p.to_ascii_lowercase()).collect();
     meta.submeshes
         .iter()
         .filter(|sm| {
             sm.name
                 .as_deref()
-                .is_some_and(|n| n.to_ascii_lowercase() == target)
+                .is_some_and(|n| targets.contains(&n.to_ascii_lowercase()))
         })
         .map(|sm| sm.index)
         .collect()
@@ -432,7 +437,7 @@ fn pick_part_on_click(
     metadata: Option<Res<ModelMetadata>>,
     meshes: Query<(&Aabb, &GlobalTransform, &Mesh3d)>,
     mesh_assets: Option<Res<Assets<Mesh>>>,
-    mut selected: ResMut<SelectedPart>,
+    mut selected: ResMut<SelectedParts>,
 ) {
     let (Some(window), Some(camera_tuple)) = (window, camera_query) else {
         return;
@@ -490,7 +495,16 @@ fn pick_part_on_click(
     }
 
     if let Some((idx, _, hit_pos)) = best {
-        selected.0 = Some(idx);
+        let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
+        if ctrl {
+            if let Some(pos) = selected.0.iter().position(|&x| x == idx) {
+                selected.0.remove(pos);
+            } else {
+                selected.0.push(idx);
+            }
+        } else {
+            selected.0 = vec![idx];
+        }
         if let Some(meta) = metadata.as_ref()
             && let Some(sm) = meta.0.submeshes.get(idx)
         {
@@ -512,14 +526,14 @@ fn pick_part_on_click(
             println!("Picked submesh [{idx}] at ({:.3}, {:.3}, {:.3})", hit_pos.x, hit_pos.y, hit_pos.z);
         }
     } else {
-        selected.0 = None;
+        selected.0.clear();
     }
 }
 
 fn handle_metadata_keys(
     keys: Res<ButtonInput<KeyCode>>,
     mut helpers: ResMut<ShowHelpers>,
-    mut selected: ResMut<SelectedPart>,
+    mut selected: ResMut<SelectedParts>,
     metadata: Option<Res<ModelMetadata>>,
     model_bounds: Option<Res<ModelBounds>>,
     pivot: Option<Single<&GlobalTransform, With<Pivot>>>,
@@ -542,19 +556,19 @@ fn handle_metadata_keys(
     {
         let count = meta.0.submeshes.len();
         if keys.just_pressed(KeyCode::BracketRight) {
-            let next = match selected.0 {
+            let next = match selected.0.last().copied() {
                 Some(i) => (i + 1) % count,
                 None => 0,
             };
-            selected.0 = Some(next);
+            selected.0 = vec![next];
             print!("Selected ");
             print_submesh_line(&meta.0.submeshes[next]);
         } else if keys.just_pressed(KeyCode::BracketLeft) {
-            let prev = match selected.0 {
+            let prev = match selected.0.first().copied() {
                 Some(0) | None => count - 1,
                 Some(i) => i - 1,
             };
-            selected.0 = Some(prev);
+            selected.0 = vec![prev];
             print!("Selected ");
             print_submesh_line(&meta.0.submeshes[prev]);
         }
@@ -563,19 +577,30 @@ fn handle_metadata_keys(
     if keys.just_pressed(KeyCode::KeyF)
         && let (Some(mut cam), Some(model_bounds)) = (camera, model_bounds)
     {
-        let target_bounds = selected
-            .0
-            .and_then(|idx| metadata.as_ref().and_then(|m| m.0.submeshes.get(idx)))
-            .map(|sm| {
-                let pivot_tf = pivot.as_ref().map(|p| p.affine()).unwrap_or(Affine3A::IDENTITY);
-                let world_center = pivot_tf.transform_point3(sm.bounds.center);
-                let radius = (sm.bounds.size.length() * 0.5).max(0.02);
-                ModelBounds {
-                    center: world_center,
-                    radius,
+        let target_bounds = if !selected.0.is_empty()
+            && let Some(meta) = metadata.as_ref()
+        {
+            let mut min = Vec3::splat(f32::INFINITY);
+            let mut max = Vec3::splat(f32::NEG_INFINITY);
+            let mut any = false;
+            for &idx in &selected.0 {
+                if let Some(sm) = meta.0.submeshes.get(idx) {
+                    min = min.min(sm.bounds.min);
+                    max = max.max(sm.bounds.max);
+                    any = true;
                 }
-            })
-            .unwrap_or(*model_bounds);
+            }
+            if any {
+                let pivot_tf = pivot.as_ref().map(|p| p.affine()).unwrap_or(Affine3A::IDENTITY);
+                let center = pivot_tf.transform_point3((min + max) * 0.5);
+                let radius = ((max - min).length() * 0.5).max(0.02);
+                ModelBounds { center, radius }
+            } else {
+                *model_bounds
+            }
+        } else {
+            *model_bounds
+        };
 
         let size = options
             .as_deref()
@@ -592,7 +617,7 @@ fn handle_metadata_keys(
 fn draw_helpers(
     mut gizmos: Gizmos,
     helpers: Res<ShowHelpers>,
-    selected: Res<SelectedPart>,
+    selected: Res<SelectedParts>,
     metadata: Option<Res<ModelMetadata>>,
     model_bounds: Option<Res<ModelBounds>>,
     pivot: Option<Single<&GlobalTransform, With<Pivot>>>,
@@ -633,12 +658,15 @@ fn draw_helpers(
         }
     }
 
-    if let (Some(idx), Some(meta)) = (selected.0, metadata.as_ref())
-        && let Some(sm) = meta.0.submeshes.get(idx)
-    {
-        let b = &sm.bounds;
-        let tf = pivot_tf * Transform::from_translation(b.center).with_scale(b.size.max(Vec3::splat(0.005)));
-        gizmos.cube(tf, Color::srgb(1.0, 0.82, 0.15));
+    if let Some(meta) = metadata.as_ref() {
+        for &idx in &selected.0 {
+            if let Some(sm) = meta.0.submeshes.get(idx) {
+                let b = &sm.bounds;
+                let tf = pivot_tf
+                    * Transform::from_translation(b.center).with_scale(b.size.max(Vec3::splat(0.005)));
+                gizmos.cube(tf, Color::srgb(1.0, 0.82, 0.15));
+            }
+        }
     }
 }
 

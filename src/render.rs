@@ -1364,7 +1364,7 @@ mod tests {
                 target: None,
                 zoom: None,
                 msaa: None,
-                part: None,
+                parts: Vec::new(),
                 helpers: false,
                 list_parts: false,
                 ktx2: Ktx2Options::default(),
