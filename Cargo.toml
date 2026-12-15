@@ -9,41 +9,22 @@ description = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models"
 license-file = "LICENSE"
 
 [dependencies]
-base64 = "0.23"
-bytemuck = { version = "1", features = ["derive"] }
-clap = { version = "4", features = ["derive"] }
-ctt = { version = "0.6.1", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt"] }
+base64 = "*"
+bytemuck = { version = "*", features = ["derive"] }
+clap = { version = "*", features = ["derive"] }
+ctt = { version = "*", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt"] }
 fasteval = '*'
-glam = "0.30"
-gltf = { version = "1.4", features = ["names", "utils", "extras"] }
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
-ktx2 = "0.5"
-basis-universal = "0.3"
-notify = "8"
-percent-encoding = "2"
-serde_json = "1.0.154"
+glam = "*"
+gltf = { version = "*", features = ["names", "utils", "extras"] }
+image = { version = "*", default-features = false, features = ["png", "jpeg", "webp"] }
+ktx2 = "*"
+basis-universal = "*"
+notify = "*"
+percent-encoding = "*"
+serde_json = "*"
 vulkano = { git = "https://github.com/vulkano-rs/vulkano", default-features = false, features = ["macros"] }
 ui = { git = "https://github.com/Matthias-Fauconneau/ui" }
 vulkano-spirv = { git = "https://github.com/Matthias-Fauconneau/vulkano-spirv" }
 
 [build-dependencies]
 glbviewer-shaders = { path = "crates/shaders" }
-
-[profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
-opt-level = 3
-
-# Local release builds: fast compilation without whole-graph LTO.
-[profile.release]
-opt-level = 1
-
-[profile.release.package."*"]
-opt-level = 3
-strip = "debuginfo"
-
-[profile.dist]
-inherits = "release"
-codegen-units = 1
-lto = "thin"
