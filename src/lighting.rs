@@ -31,7 +31,7 @@ pub fn sun_view_proj(light: Option<LightAngle>, bounds: &ModelBounds) -> Mat4 {
     let light_pos = bounds.center - tf.forward() * (r * 2.0);
     let light_tf = Transform::from_translation(light_pos).with_rotation(tf.rotation);
     let view = light_tf.view_matrix();
-    let proj = Mat4::orthographic_rh(-r, r, -r, r, 0.01, r * 4.0);
+    let proj = glam::camera::rh::proj::directx::orthographic(-r, r, -r, r, 0.01, r * 4.0);
     proj * view
 }
 

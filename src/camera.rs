@@ -144,7 +144,12 @@ impl Projection {
     pub fn matrix(&self, aspect: f32) -> Mat4 {
         let proj = match *self {
             Self::Perspective(p) => {
-                Mat4::perspective_rh(p.fov, aspect.max(1e-4), p.near.max(1e-5), p.far)
+                glam::camera::rh::proj::directx::perspective(
+                    p.fov,
+                    aspect.max(1e-4),
+                    p.near.max(1e-5),
+                    p.far,
+                )
             }
             Self::Orthographic(o) => {
                 let (w, h) = match o.scaling_mode {
@@ -162,7 +167,7 @@ impl Projection {
                 };
                 let hw = 0.5 * w * o.scale;
                 let hh = 0.5 * h * o.scale;
-                Mat4::orthographic_rh(-hw, hw, -hh, hh, o.near, o.far)
+                glam::camera::rh::proj::directx::orthographic(-hw, hw, -hh, hh, o.near, o.far)
             }
         };
         proj

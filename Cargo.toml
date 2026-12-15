@@ -1,30 +1,30 @@
 [workspace]
-members = [".", "crates/shaders"]
+members = ['.', 'crates/shaders']
 
 [package]
-name = "glbviewer"
-version = "0.1.0"
-edition = "2024"
-description = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models"
-license-file = "LICENSE"
+name = 'glbviewer'
+version = '0.1.0'
+edition = '2024'
+description = 'A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models'
+license-file = 'LICENSE'
 
 [dependencies]
-base64 = "*"
-bytemuck = { version = "*", features = ["derive"] }
-clap = { version = "*", features = ["derive"] }
-ctt = { version = "*", default-features = false, features = ["encoder-intel", "encoder-bc7enc", "ispc-prebuilt"] }
+base64 = '*'
+bytemuck = { version = '*', features = ['derive'] }
+clap = { version = '*', features = ['derive'] }
+ctt = { version = '*', default-features = false, features = ['encoder-intel', 'encoder-bc7enc', 'ispc-build-from-source', 'rayon'] }
 fasteval = '*'
-glam = "*"
-gltf = { version = "*", features = ["names", "utils", "extras"] }
-image = { version = "*", default-features = false, features = ["png", "jpeg", "webp"] }
-ktx2 = "*"
-basis-universal = "*"
-notify = "*"
-percent-encoding = "*"
-serde_json = "*"
-vulkano = { git = "https://github.com/vulkano-rs/vulkano", default-features = false, features = ["macros"] }
-ui = { git = "https://github.com/Matthias-Fauconneau/ui" }
-vulkano-spirv = { git = "https://github.com/Matthias-Fauconneau/vulkano-spirv" }
+glam = '*'
+gltf = { version = '*', features = ['names', 'utils', 'extras'] }
+image = { version = '*', default-features = false, features = ['png', 'jpeg', 'webp'] }
+ktx2 = '*'
+basis-universal = '*'
+notify = '*'
+percent-encoding = '*'
+serde_json = '*'
+vulkano = { git = 'https://github.com/vulkano-rs/vulkano', default-features = false, features = ['macros'] }
+ui = { git = 'https://github.com/Matthias-Fauconneau/ui' }
+vulkano-spirv = { git = 'https://github.com/Matthias-Fauconneau/vulkano-spirv' }
 
 [build-dependencies]
-glbviewer-shaders = { path = "crates/shaders" }
+glbviewer-shaders = { path = 'crates/shaders' }
