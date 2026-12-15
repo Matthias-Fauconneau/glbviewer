@@ -195,6 +195,7 @@ pub struct CliOptions {
     pub wireframe: bool,
     pub sheet: bool,
     pub ortho: bool,
+    pub fov: Option<f32>,
     pub scale: Option<f32>,
     pub target: Option<Vec3>,
     pub zoom: Option<f32>,
@@ -322,6 +323,10 @@ struct CliArgs {
     #[arg(long)]
     ortho: bool,
 
+    /// Vertical field of view in degrees for perspective projection (0 < deg < 180; supports math expressions).
+    #[arg(long, value_name = "DEGREES", conflicts_with = "ortho", value_parser = parse_fov)]
+    fov: Option<f32>,
+
     /// Explicit view scale (accepts math expressions like 1/6); disables auto-fit.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_scale)]
     scale: Option<f32>,
@@ -435,6 +440,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         wireframe: parsed.wireframe,
         sheet: parsed.sheet,
         ortho: parsed.ortho,
+        fov: parsed.fov,
         scale: parsed.scale,
         target: parsed.target,
         zoom: parsed.zoom,
@@ -714,6 +720,13 @@ fn parse_scale(value: &str) -> Result<f32, String> {
 
 fn parse_zoom(value: &str) -> Result<f32, String> {
     parse_positive_f32(value, "zoom")
+}
+
+fn parse_fov(value: &str) -> Result<f32, String> {
+    let deg = parse_positive_f32(value, "fov")?;
+    (deg < 180.0)
+        .then_some(deg)
+        .ok_or_else(|| format!("fov must be less than 180 degrees: '{value}'"))
 }
 
 fn parse_positive_f32(value: &str, name: &str) -> Result<f32, String> {

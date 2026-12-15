@@ -280,7 +280,8 @@ fn prepare_capture_pass(
                 center_offset_px: fit.center_offset_px,
             });
         } else {
-            camera::reset_projection_zoom(projection);
+            let base_fov = camera::base_fov(Some(&options));
+            camera::reset_projection_zoom(projection, base_fov);
             // Tight projected fit; falls back to the bounding-sphere fit
             // when `--scale` or `--target` is set, or there are no usable points.
             // Empty borders left by the silhouette are trimmed on save.
@@ -310,6 +311,7 @@ fn prepare_capture_pass(
                 projection,
                 options.target,
                 options.zoom,
+                base_fov,
             );
             if let Some(target) = targets.for_mode(pass.mode) {
                 **render_target = RenderTarget::Image(target.into());
@@ -1360,6 +1362,7 @@ mod tests {
                 wireframe: false,
                 sheet: false,
                 ortho: false,
+                fov: None,
                 scale: None,
                 target: None,
                 zoom: None,

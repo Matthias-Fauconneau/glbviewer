@@ -110,6 +110,7 @@ mod tests {
             wireframe: false,
             sheet: false,
             ortho: false,
+            fov: None,
             scale: None,
             target: None,
             zoom: None,

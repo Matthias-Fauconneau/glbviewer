@@ -136,17 +136,26 @@ impl Default for Zoom {
     }
 }
 
+/// Returns the configured vertical field of view in radians, defaulting to [`FOV`].
+pub fn base_fov(options: Option<&CliOptions>) -> f32 {
+    options
+        .and_then(|options| options.fov)
+        .map(f32::to_radians)
+        .unwrap_or(FOV)
+}
+
 fn spawn_camera(
     mut commands: Commands,
     mut images: Option<ResMut<Assets<Image>>>,
     options: Option<Res<CliOptions>>,
 ) {
     let ortho = options.as_ref().is_some_and(|options| options.ortho);
+    let init_fov = base_fov(options.as_deref());
     let projection = if ortho {
         Projection::Orthographic(OrthographicProjection::default_3d())
     } else {
         Projection::Perspective(PerspectiveProjection {
-            fov: FOV,
+            fov: init_fov,
             ..default()
         })
     };
@@ -310,6 +319,7 @@ pub fn apply_target_and_zoom(
     projection: &mut Projection,
     target: Option<Vec3>,
     zoom: Option<f32>,
+    base_fov_rad: f32,
 ) {
     if let Some(target_pos) = target {
         transform.translation += target_pos - bounds.center;
@@ -318,7 +328,7 @@ pub fn apply_target_and_zoom(
         let z = z.clamp(Zoom::MIN, Zoom::MAX);
         match projection {
             Projection::Perspective(perspective) => {
-                perspective.fov = zoomed_fov(FOV, z);
+                perspective.fov = zoomed_fov(base_fov_rad, z);
             }
             Projection::Orthographic(orthographic) => {
                 orthographic.scale = 1.0 / z;
@@ -329,9 +339,9 @@ pub fn apply_target_and_zoom(
 }
 
 /// Resets projection zoom back to `1.0` before a fresh headless pass fit.
-pub fn reset_projection_zoom(projection: &mut Projection) {
+pub fn reset_projection_zoom(projection: &mut Projection, base_fov_rad: f32) {
     match projection {
-        Projection::Perspective(perspective) => perspective.fov = FOV,
+        Projection::Perspective(perspective) => perspective.fov = base_fov_rad,
         Projection::Orthographic(orthographic) => orthographic.scale = 1.0,
         _ => {}
     }
@@ -664,10 +674,15 @@ pub fn frame_camera_for_ortho_fit(
 /// Zooms by narrowing the perspective field of view or scaling the
 /// orthographic projection, so that zooming in never moves the camera inside
 /// the model.
-pub fn apply_zoom(zoom: Res<Zoom>, mut projection: Single<&mut Projection, With<Camera3d>>) {
+pub fn apply_zoom(
+    zoom: Res<Zoom>,
+    mut projection: Single<&mut Projection, With<Camera3d>>,
+    options: Option<Res<CliOptions>>,
+) {
+    let fov = base_fov(options.as_deref());
     match &mut **projection {
         Projection::Perspective(perspective) => {
-            perspective.fov = zoomed_fov(FOV, zoom.0);
+            perspective.fov = zoomed_fov(fov, zoom.0);
         }
         Projection::Orthographic(orthographic) => {
             orthographic.scale = 1.0 / zoom.0;
@@ -780,6 +795,7 @@ mod tests {
             wireframe: false,
             sheet: false,
             ortho: true,
+            fov: None,
             scale: None,
             target: None,
             zoom: None,
@@ -847,6 +863,7 @@ mod tests {
             wireframe: false,
             sheet: false,
             ortho,
+            fov: None,
             scale: Some(scale),
             target: None,
             zoom: None,
@@ -987,6 +1004,7 @@ mod tests {
             wireframe: false,
             sheet: false,
             ortho: false,
+            fov: None,
             scale: None,
             target: None,
             zoom: None,
