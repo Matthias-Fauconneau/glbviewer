@@ -21,6 +21,8 @@ struct Uniforms {
 @group(0) @binding(7) var uv_grid_tex: texture_2d<f32>;
 @group(0) @binding(8) var tex_sampler: sampler;
 @group(0) @binding(9) var shadow_sampler: sampler;
+@group(0) @binding(10) var tonemap_lut_tex: texture_3d<f32>;
+@group(0) @binding(11) var tonemap_lut_sampler: sampler;
 
 struct VertexInput {
     @location(0) position: vec3<f32>,
@@ -76,13 +78,15 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
-fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
-    let a = 2.51;
-    let b = 0.03;
-    let c = 2.43;
-    let d = 0.59;
-    let e = 0.14;
-    return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+fn tonemap(stimulus: vec3<f32>) -> vec3<f32> {
+    let s = max(stimulus, vec3<f32>(0.0));
+    let uv = (s / (s + 1.0)) * (47.0 / 48.0) + (0.5 / 48.0);
+    return textureSampleLevel(
+        tonemap_lut_tex,
+        tonemap_lut_sampler,
+        clamp(uv, vec3<f32>(0.0), vec3<f32>(1.0)),
+        0.0,
+    ).rgb;
 }
 
 fn compute_shadow(world_pos: vec3<f32>, n: vec3<f32>, light_dir: vec3<f32>) -> f32 {
@@ -204,7 +208,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let diffuse = kd * albedo / PI;
 
     let shadow = compute_shadow(in.world_pos, n, light_dir);
-    let sun_radiance = vec3<f32>(3.2);
+    let sun_radiance = vec3<f32>(10.0);
     let direct = (diffuse + specular) * sun_radiance * n_dot_l * shadow;
 
     let ambient = vec3<f32>(u.light_dir_and_ambient.w) * albedo * ao;
@@ -212,6 +216,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     if (u.flags.w != 0u) {
         color = mix(color, vec3<f32>(1.0, 0.75, 0.2), 0.22);
     }
-    color = aces_tonemap(color);
+    color = tonemap(color);
     return vec4<f32>(color, out_alpha);
 }

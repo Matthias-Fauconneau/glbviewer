@@ -25,6 +25,7 @@ serde_json = '*'
 vulkano = { git = 'https://github.com/vulkano-rs/vulkano', default-features = false, features = ['macros'] }
 ui = { git = 'https://github.com/Matthias-Fauconneau/ui' }
 vulkano-spirv = { git = 'https://github.com/Matthias-Fauconneau/vulkano-spirv' }
+zstd = '*'
 
 [build-dependencies]
 glbviewer-shaders = { path = 'crates/shaders' }

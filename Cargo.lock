@@ -543,6 +543,7 @@ dependencies = [
  "ui",
  "vulkano",
  "vulkano-spirv",
+ "zstd",
 ]
 
 [[package]]

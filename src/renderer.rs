@@ -256,6 +256,8 @@ pub struct VulkanRenderer {
     shadow_image_view: Arc<ImageView>,
     tex_sampler: Arc<Sampler>,
     shadow_sampler: Arc<Sampler>,
+    tonemap_lut_view: Arc<ImageView>,
+    tonemap_lut_sampler: Arc<Sampler>,
     uv_grid_view: Arc<ImageView>,
     white_view: Arc<ImageView>,
     flat_normal_view: Arc<ImageView>,
@@ -323,6 +325,17 @@ impl VulkanRenderer {
                 ..default()
             },
         )?;
+        let tonemap_lut_sampler = Sampler::new(
+            &context.device,
+            &SamplerCreateInfo {
+                mag_filter: Filter::Linear,
+                min_filter: Filter::Linear,
+                mipmap_mode: SamplerMipmapMode::Linear,
+                address_mode: [SamplerAddressMode::ClampToEdge; 3],
+                ..default()
+            },
+        )?;
+        let tonemap_lut_view = upload_tony_mc_mapface_lut(context, commands)?;
 
         let uv_pixels = generate_uv_grid_pixels(UV_GRID_SIZE);
         let uv_grid_view = upload_rgba8_texture(
@@ -359,6 +372,8 @@ impl VulkanRenderer {
             shadow_image_view,
             tex_sampler,
             shadow_sampler,
+            tonemap_lut_view,
+            tonemap_lut_sampler,
             uv_grid_view,
             white_view,
             flat_normal_view,
@@ -675,7 +690,7 @@ impl VulkanRenderer {
                 mat.emissive[2],
                 mat.alpha_cutoff,
             ],
-            light_dir_and_ambient: [light_dir.x, light_dir.y, light_dir.z, 0.08],
+            light_dir_and_ambient: [light_dir.x, light_dir.y, light_dir.z, 0.20],
             camera_pos_and_y_scale: [camera_pos.x, camera_pos.y, camera_pos.z, world_y_scale],
             pbr_params: [
                 mat.metallic,
@@ -744,6 +759,8 @@ impl VulkanRenderer {
                 WriteDescriptorSet::image(7, &img_info(&self.uv_grid_view)),
                 WriteDescriptorSet::image(8, &samp_info(&self.tex_sampler)),
                 WriteDescriptorSet::image(9, &samp_info(&self.shadow_sampler)),
+                WriteDescriptorSet::image(10, &img_info(&self.tonemap_lut_view)),
+                WriteDescriptorSet::image(11, &samp_info(&self.tonemap_lut_sampler)),
             ],
             &[],
         )?;
@@ -1181,6 +1198,46 @@ fn build_shadow_pipeline(
     Ok(pipeline)
 }
 
+fn upload_tony_mc_mapface_lut(
+    context: &Context,
+    commands: &mut Commands,
+) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+    const LUT_KTX2: &[u8] = include_bytes!("../assets/tony_mc_mapface.ktx2");
+    let reader = ktx2::Reader::new(LUT_KTX2)?;
+    let header = reader.header();
+    let level = reader
+        .levels()
+        .next()
+        .ok_or("tony_mc_mapface.ktx2 has no mip levels")?;
+    let bytes = match header.supercompression_scheme {
+        None => level.data.to_vec(),
+        Some(ktx2::SupercompressionScheme::Zstandard) => zstd::decode_all(level.data)?,
+        Some(other) => {
+            return Err(format!("unsupported KTX2 supercompression: {other:?}").into());
+        }
+    };
+    let image = Image::new(
+        &context.memory_allocator,
+        &ImageCreateInfo {
+            image_type: ImageType::Dim3d,
+            format: Format::E5B9G9R9_UFLOAT_PACK32,
+            extent: [
+                header.pixel_width.max(1),
+                header.pixel_height.max(1),
+                header.pixel_depth.max(1),
+            ],
+            usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
+            ..default()
+        },
+        &default(),
+    )?;
+    let buf = from_iter(context, BufferUsage::TRANSFER_SRC, bytes)?;
+    let mut copy = CopyBufferToImageInfo::new(buf, image.clone());
+    copy.regions[0].image_subresource.layer_count = Some(1);
+    commands.copy_buffer_to_image(copy)?;
+    Ok(ImageView::new_default(&image)?)
+}
+
 fn upload_texture_data(
     context: &Context,
     commands: &mut Commands,
@@ -1210,6 +1267,8 @@ fn upload_rgba8_texture(
         &default(),
     )?;
     let buf = from_iter(context, BufferUsage::TRANSFER_SRC, rgba8.iter().copied())?;
-    commands.copy_buffer_to_image(CopyBufferToImageInfo::new(buf, image.clone()))?;
+    let mut copy = CopyBufferToImageInfo::new(buf, image.clone());
+    copy.regions[0].image_subresource.layer_count = Some(1);
+    commands.copy_buffer_to_image(copy)?;
     Ok(ImageView::new_default(&image)?)
 }
