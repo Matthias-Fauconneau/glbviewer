@@ -108,6 +108,16 @@ impl ViewerState {
         base + self.pan.0
     }
 
+    /// Re-centers the camera and orbit target on `bounds` while preserving orientation and distance.
+    pub fn center_on_bounds(&mut self, bounds: Option<ModelBounds>) {
+        let old_target = self.orbit_target();
+        self.bounds = bounds;
+        self.options.target = None;
+        self.pan = PanOffset::default();
+        let new_target = self.orbit_target();
+        self.transform.translation += new_target - old_target;
+    }
+
     pub fn orbit(&mut self, delta_px: Vec2) {
         if delta_px == Vec2::ZERO {
             return;
@@ -398,5 +408,33 @@ mod tests {
         assert_eq!(state.mode, RenderMode::Albedo);
         state.handle_key('s');
         assert_eq!(state.mode, RenderMode::Shadow);
+    }
+
+    #[test]
+    fn center_on_bounds_shifts_camera_and_orbit_target_preserving_distance() {
+        let mut opts = test_options();
+        opts.target = Some(Vec3::new(1.0, 0.0, 0.0));
+        let mut state = ViewerState::new(
+            opts,
+            Some(ModelBounds {
+                center: Vec3::ZERO,
+                radius: 1.0,
+            }),
+            Vec::new(),
+        );
+        state.pan_view(Vec2::new(20.0, 10.0), Vec2::new(512.0, 384.0));
+        let old_offset = state.transform.translation - state.orbit_target();
+        let old_rotation = state.transform.rotation;
+
+        let part_bounds = ModelBounds {
+            center: Vec3::new(4.0, 2.0, -3.0),
+            radius: 0.5,
+        };
+        state.center_on_bounds(Some(part_bounds));
+
+        assert!(state.orbit_target().abs_diff_eq(part_bounds.center, 1e-6));
+        assert_eq!(state.pan.0, Vec3::ZERO);
+        assert_eq!(state.transform.rotation, old_rotation);
+        assert!((state.transform.translation - state.orbit_target()).abs_diff_eq(old_offset, 1e-5));
     }
 }

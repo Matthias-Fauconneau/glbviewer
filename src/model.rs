@@ -561,20 +561,30 @@ fn compute_flat_normals(positions: &[[f32; 3]], indices: &[u32]) -> Vec<[f32; 3]
     normals
 }
 
+/// Computes the bounding sphere enclosing `selected_parts`, or all `primitives` when
+/// `selected_parts` is empty.
+pub fn bounds_for_selection(
+    primitives: &[LoadedPrimitive],
+    selected_parts: &[usize],
+) -> Option<ModelBounds> {
+    let filtered = primitives
+        .iter()
+        .filter(|p| selected_parts.is_empty() || selected_parts.contains(&p.submesh_index));
+    bounding_sphere(filtered.map(|p| (p.local_aabb, p.transform)))
+        .map(|(center, radius)| ModelBounds { center, radius })
+}
+
 fn measure_primitives(
     primitives: &[LoadedPrimitive],
     selected_parts: &[usize],
 ) -> (Option<ModelBounds>, ModelPoints) {
-    let filtered: Vec<&LoadedPrimitive> = primitives
-        .iter()
-        .filter(|p| selected_parts.is_empty() || selected_parts.contains(&p.submesh_index))
-        .collect();
-
-    let bounds = bounding_sphere(filtered.iter().map(|p| (p.local_aabb, p.transform)))
-        .map(|(center, radius)| ModelBounds { center, radius });
+    let bounds = bounds_for_selection(primitives, selected_parts);
 
     let mut points = Vec::new();
-    for prim in filtered {
+    for prim in primitives
+        .iter()
+        .filter(|p| selected_parts.is_empty() || selected_parts.contains(&p.submesh_index))
+    {
         points.reserve(prim.positions.len());
         for &p in &prim.positions {
             points.push(prim.transform.transform_point3(Vec3::from(p)));

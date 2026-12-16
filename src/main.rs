@@ -40,6 +40,14 @@ struct ViewerWidget {
 }
 
 impl ViewerWidget {
+    fn center_camera_on_selection(&mut self) {
+        let bounds = model::bounds_for_selection(
+            &self.renderer.model().primitives,
+            &self.state.selected_parts,
+        );
+        self.state.center_on_bounds(bounds);
+    }
+
     fn build_helper_lines(&self) -> Vec<LineVertex> {
         if !self.state.show_helpers {
             return Vec::new();
@@ -154,8 +162,14 @@ impl Widget for ViewerWidget {
             Event::Key(ch) => {
                 if *ch == '⇧' {
                     self.state.shift_held = !self.state.shift_held;
-                } else if self.state.handle_key(*ch) {
-                    need_paint = true;
+                } else {
+                    let had_selection = !self.state.selected_parts.is_empty();
+                    if self.state.handle_key(*ch) {
+                        if had_selection && self.state.selected_parts.is_empty() {
+                            self.center_camera_on_selection();
+                        }
+                        need_paint = true;
+                    }
                 }
             }
             Event::Button {
@@ -195,6 +209,7 @@ impl Widget for ViewerWidget {
                                         }
                                         self.state.selected_parts.push(hit_idx);
                                     }
+                                    self.center_camera_on_selection();
                                     if let Some(meta) = &self.renderer.model().metadata
                                         && let Some(sm) = meta.submeshes.get(hit_idx)
                                     {
