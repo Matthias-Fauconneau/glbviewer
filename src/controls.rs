@@ -194,6 +194,7 @@ impl ViewerState {
             'a' => self.mode.toggle(RenderMode::Albedo),
             's' => self.mode.toggle(RenderMode::Shadow),
             'k' => self.mode.toggle(RenderMode::Clay),
+            'd' => self.mode.toggle(RenderMode::Depth),
             'w' => self.wireframe = !self.wireframe,
             't' => self.toggle_view_control(),
             'h' => self.show_helpers = !self.show_helpers,

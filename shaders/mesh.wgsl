@@ -132,6 +132,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         return vec4<f32>(y, y, y, 1.0);
     }
 
+    if (mode == 7u) {
+        let d = clamp(1.0 - in.clip_pos.z, 0.0, 1.0);
+        return vec4<f32>(d, d, d, 1.0);
+    }
+
     let light_dir = normalize(u.light_dir_and_ambient.xyz);
 
     if (mode == 5u) {

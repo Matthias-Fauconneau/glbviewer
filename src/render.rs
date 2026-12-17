@@ -538,7 +538,7 @@ pub fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>>
     if is_ktx2 {
         save_ktx2(&image, &job.output, job.overwrite, job.mode, &job.ktx2)?;
     } else {
-        save_png(&image, &job.output, job.overwrite, job.mode == RenderMode::WorldY)?;
+        save_png(&image, &job.output, job.overwrite, matches!(job.mode, RenderMode::WorldY | RenderMode::Depth))?;
     }
     if let Some(meta) = meta {
         save_metadata(&meta, &job.output.with_extension("json"), job.overwrite)?;
@@ -577,7 +577,7 @@ fn save_ktx2(
     let (owned_bytes, format, color_space, alpha, stride) =
         if image.format == CaptureFormat::Rgba16Float {
             let data = rgba16float_data(image)?;
-            if mode == RenderMode::WorldY {
+            if matches!(mode, RenderMode::WorldY | RenderMode::Depth) {
                 let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 2);
                 for pixel in data.chunks_exact(8) {
                     let alpha_u16 = f16_bytes_to_u16(&pixel[6..8]);
@@ -611,7 +611,7 @@ fn save_ktx2(
         } else {
             let is_srgb = !matches!(
                 mode,
-                RenderMode::Normals | RenderMode::WorldY | RenderMode::Shadow
+                RenderMode::Normals | RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow
             );
             (
                 image.data.clone(),
@@ -633,7 +633,7 @@ fn save_ktx2(
     let format_str = ktx2_opts.format.as_deref().unwrap_or(match mode {
         RenderMode::Albedo | RenderMode::Lit | RenderMode::UvGrid | RenderMode::Clay => "intel_bc7",
         RenderMode::Normals => "bc5",
-        RenderMode::WorldY | RenderMode::Shadow => "bc4",
+        RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow => "bc4",
     });
     let target_format = {
         use ctt::FormatExt as _;

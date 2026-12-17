@@ -114,6 +114,8 @@ pub enum RenderMode {
     Shadow,
     /// Neutral matte gray clay shading to highlight 3D sculpting volume.
     Clay,
+    /// View-space proximity depth (1.0 near, 0.0 far; 16-bit grayscale PNG).
+    Depth,
 }
 
 impl RenderMode {
@@ -132,6 +134,7 @@ impl RenderMode {
             Self::UvGrid => "uv-grid",
             Self::Shadow => "shadow",
             Self::Clay => "clay",
+            Self::Depth => "depth",
         }
     }
 

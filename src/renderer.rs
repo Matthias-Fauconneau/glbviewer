@@ -526,6 +526,7 @@ impl VulkanRenderer {
             RenderMode::UvGrid => 4u32,
             RenderMode::Shadow => 5u32,
             RenderMode::Clay => 6u32,
+            RenderMode::Depth => 7u32,
         };
 
         let use_wireframe = wireframe && self.fill_mode_non_solid;

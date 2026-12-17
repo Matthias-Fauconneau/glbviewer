@@ -176,7 +176,7 @@ impl Projection {
 
 /// Returns the offscreen render target [`Format`] for `mode`.
 pub fn target_format(mode: RenderMode) -> Format {
-    if matches!(mode, RenderMode::Normals | RenderMode::WorldY) {
+    if matches!(mode, RenderMode::Normals | RenderMode::WorldY | RenderMode::Depth) {
         Format::R16G16B16A16_SFLOAT
     } else {
         Format::R8G8B8A8_SRGB
@@ -185,7 +185,7 @@ pub fn target_format(mode: RenderMode) -> Format {
 
 /// Returns the background clear color for `mode` (linear RGBA).
 pub fn clear_color_for_mode(mode: RenderMode) -> [f32; 4] {
-    if mode == RenderMode::WorldY {
+    if matches!(mode, RenderMode::WorldY | RenderMode::Depth) {
         [0.0, 0.0, 0.0, 0.0]
     } else {
         // sRGB (0.15, 0.15, 0.18) in linear ~ 0.0194, 0.0194, 0.0273
@@ -206,7 +206,7 @@ pub fn effective_msaa(mode: RenderMode, override_msaa: Option<Msaa>) -> Msaa {
 }
 
 pub fn uses_single_sample_default(mode: RenderMode) -> bool {
-    matches!(mode, RenderMode::Normals | RenderMode::WorldY | RenderMode::Albedo)
+    matches!(mode, RenderMode::Normals | RenderMode::WorldY | RenderMode::Depth | RenderMode::Albedo)
 }
 
 /// How much the view is magnified: at 1 the model just fits the window, at 2
