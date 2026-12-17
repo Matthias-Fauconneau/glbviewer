@@ -346,7 +346,24 @@ pub fn load_model(path: &Path, options: &CliOptions) -> Result<LoadedModel, Stri
         Vec::new()
     };
 
-    let (bounds, points) = measure_primitives(&primitives, &selected_parts);
+    let frame_parts = if let (Some(meta), false) = (&parsed_meta, options.frame_parts.is_empty()) {
+        let matching = metadata::matching_submesh_indices(meta, &options.frame_parts);
+        if matching.is_empty() {
+            eprintln!(
+                "warning: frame parts {:?} not found in metadata; framing full model",
+                options.frame_parts
+            );
+        }
+        meta.submeshes
+            .iter()
+            .filter(|sm| matching.contains(&sm.index))
+            .map(|sm| sm.index)
+            .collect()
+    } else {
+        selected_parts.clone()
+    };
+
+    let (bounds, points) = measure_primitives(&primitives, &frame_parts);
 
     Ok(LoadedModel {
         primitives,

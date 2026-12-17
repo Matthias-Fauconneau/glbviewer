@@ -133,6 +133,7 @@ struct ShadowUniforms {
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct MeshUniforms {
     view_proj: [[f32; 4]; 4],
+    view: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
     normal_mat: [[f32; 4]; 4],
     light_vp: [[f32; 4]; 4],
@@ -453,6 +454,7 @@ impl VulkanRenderer {
         clear_color: [f32; 4],
         mode: RenderMode,
         view_proj: Mat4,
+        view: Mat4,
         camera_pos: Vec3,
         light: Option<LightAngle>,
         world_y_scale: f32,
@@ -527,6 +529,7 @@ impl VulkanRenderer {
             RenderMode::Shadow => 5u32,
             RenderMode::Clay => 6u32,
             RenderMode::Depth => 7u32,
+            RenderMode::ViewNormals => 8u32,
         };
 
         let use_wireframe = wireframe && self.fill_mode_non_solid;
@@ -556,6 +559,7 @@ impl VulkanRenderer {
                     prim_idx,
                     mode_id,
                     view_proj,
+                    view,
                     light_vp,
                     light_dir,
                     camera_pos,
@@ -621,6 +625,7 @@ impl VulkanRenderer {
         prim_idx: usize,
         mode_id: u32,
         view_proj: Mat4,
+        view: Mat4,
         light_vp: Mat4,
         light_dir: Vec3,
         camera_pos: Vec3,
@@ -653,6 +658,7 @@ impl VulkanRenderer {
         let normal_mat = prim.transform.inverse().transpose();
         let ubo_data = MeshUniforms {
             view_proj: view_proj.to_cols_array_2d(),
+            view: view.to_cols_array_2d(),
             model: prim.transform.to_cols_array_2d(),
             normal_mat: normal_mat.to_cols_array_2d(),
             light_vp: light_vp.to_cols_array_2d(),
@@ -842,6 +848,7 @@ impl VulkanRenderer {
         msaa: Msaa,
         mode: RenderMode,
         view_proj: Mat4,
+        view: Mat4,
         camera_pos: Vec3,
         light: Option<LightAngle>,
         world_y_scale: f32,
@@ -901,6 +908,7 @@ impl VulkanRenderer {
             camera::clear_color_for_mode(mode),
             mode,
             view_proj,
+            view,
             camera_pos,
             light,
             world_y_scale,

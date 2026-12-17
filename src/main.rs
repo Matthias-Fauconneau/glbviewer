@@ -96,7 +96,8 @@ impl Widget for ViewerWidget {
             return Ok(());
         }
         let aspect = size.x as f32 / size.y as f32;
-        let view_proj = self.state.projection.matrix(aspect) * self.state.transform.view_matrix();
+        let view_mat = self.state.transform.view_matrix();
+        let view_proj = self.state.projection.matrix(aspect) * view_mat;
         let msaa = camera::effective_msaa(self.state.mode, self.state.options.msaa);
         let clear_color = camera::clear_color_for_mode(self.state.mode);
         let world_y_scale = self.state.options.scale.unwrap_or(1.0);
@@ -112,6 +113,7 @@ impl Widget for ViewerWidget {
             clear_color,
             self.state.mode,
             view_proj,
+            view_mat,
             self.state.transform.translation,
             self.state.options.light,
             world_y_scale,

@@ -187,7 +187,8 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
         };
 
         let aspect = width as f32 / height.max(1) as f32;
-        let view_proj = projection.matrix(aspect) * transform.view_matrix();
+        let view_mat = transform.view_matrix();
+        let view_proj = projection.matrix(aspect) * view_mat;
         let msaa = camera::effective_msaa(pass.mode, options.msaa);
 
         let captured = vk_renderer.render_offscreen(
@@ -197,6 +198,7 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
             msaa,
             pass.mode,
             view_proj,
+            view_mat,
             transform.translation,
             pass.light,
             world_y_scale,
@@ -611,7 +613,7 @@ fn save_ktx2(
         } else {
             let is_srgb = !matches!(
                 mode,
-                RenderMode::Normals | RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow
+                RenderMode::Normals | RenderMode::ViewNormals | RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow
             );
             (
                 image.data.clone(),
@@ -632,7 +634,7 @@ fn save_ktx2(
 
     let format_str = ktx2_opts.format.as_deref().unwrap_or(match mode {
         RenderMode::Albedo | RenderMode::Lit | RenderMode::UvGrid | RenderMode::Clay => "intel_bc7",
-        RenderMode::Normals => "bc5",
+        RenderMode::Normals | RenderMode::ViewNormals => "bc5",
         RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow => "bc4",
     });
     let target_format = {

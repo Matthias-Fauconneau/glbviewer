@@ -116,6 +116,8 @@ pub enum RenderMode {
     Clay,
     /// View-space proximity depth (1.0 near, 0.0 far; 16-bit grayscale PNG).
     Depth,
+    /// Camera/view-space surface normals (R=+X right, G=+Y down, B=+Z toward camera).
+    ViewNormals,
 }
 
 impl RenderMode {
@@ -135,6 +137,7 @@ impl RenderMode {
             Self::Shadow => "shadow",
             Self::Clay => "clay",
             Self::Depth => "depth",
+            Self::ViewNormals => "view-normals",
         }
     }
 
@@ -222,6 +225,7 @@ pub struct CliOptions {
     pub zoom: Option<f32>,
     pub msaa: Option<Msaa>,
     pub parts: Vec<String>,
+    pub frame_parts: Vec<String>,
     pub hide_parts: Vec<String>,
     pub helpers: bool,
     pub list_parts: bool,
@@ -363,6 +367,10 @@ struct CliArgs {
     #[arg(long = "part", value_name = "NAME", value_delimiter = ',')]
     part: Vec<String>,
 
+    /// Frame named submesh(es)/part(s) without highlighting them (repeatable or comma-separated).
+    #[arg(long = "frame-part", value_name = "NAME", value_delimiter = ',')]
+    frame_part: Vec<String>,
+
     /// Hide named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
     #[arg(long = "hide-part", value_name = "NAME", value_delimiter = ',')]
     hide_part: Vec<String>,
@@ -482,6 +490,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         zoom: parsed.zoom,
         msaa: parsed.msaa,
         parts: parsed.part,
+        frame_parts: parsed.frame_part,
         hide_parts: parsed.hide_part,
         helpers: parsed.helpers,
         list_parts: parsed.list_parts,

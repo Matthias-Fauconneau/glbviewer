@@ -190,6 +190,7 @@ impl ViewerState {
         match key {
             'u' => self.mode.toggle(RenderMode::UvGrid),
             'n' => self.mode.toggle(RenderMode::Normals),
+            'v' => self.mode.toggle(RenderMode::ViewNormals),
             'y' => self.mode.toggle(RenderMode::WorldY),
             'a' => self.mode.toggle(RenderMode::Albedo),
             's' => self.mode.toggle(RenderMode::Shadow),
@@ -270,6 +271,7 @@ mod tests {
             zoom: None,
             msaa: None,
             parts: Vec::new(),
+            frame_parts: Vec::new(),
             hide_parts: Vec::new(),
             helpers: false,
             list_parts: false,
