@@ -509,3 +509,49 @@ fn renders_at_default_size_tightly_fitted_and_trimmed() {
 
     std::fs::remove_file(output).unwrap();
 }
+
+/// Wireframe mode draws only the mesh edges without filling solid faces.
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn renders_the_example_cube_wireframe_without_solid_fill() {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    let output = std::env::temp_dir().join(format!(
+        "glbviewer-cube-wireframe-{}-{}.png",
+        std::process::id(),
+        now.as_nanos()
+    ));
+    let model = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let result = Command::new(env!("CARGO_BIN_EXE_glbviewer"))
+        .args([
+            "--wireframe",
+            "--output",
+            output.to_str().unwrap(),
+            "--size",
+            "320x240",
+        ])
+        .arg(model)
+        .output()
+        .expect("run glbviewer");
+
+    assert!(
+        result.status.success(),
+        "glbviewer exited with {}\nstdout:\n{}\nstderr:\n{}",
+        result.status,
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let image = image::open(&output).unwrap().to_rgba8();
+    let (width, height) = image.dimensions();
+    assert_tightly_fitted(width, height, 320, 240);
+    let total_pixels = (width * height) as usize;
+    let visible_pixels = image.pixels().filter(|pixel| pixel.0[3] > 0).count();
+    let transparent_pixels = total_pixels - visible_pixels;
+    assert!(visible_pixels > 100, "wireframe render contains no visible edges");
+    assert!(
+        transparent_pixels > visible_pixels * 2,
+        "wireframe render has too many filled pixels ({visible_pixels} visible vs {transparent_pixels} transparent)"
+    );
+
+    std::fs::remove_file(output).unwrap();
+}
