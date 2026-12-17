@@ -317,6 +317,18 @@ pub fn load_model(path: &Path, options: &CliOptions) -> Result<LoadedModel, Stri
         );
     }
 
+    if let (Some(meta), false) = (&parsed_meta, options.hide_parts.is_empty()) {
+        let hidden = metadata::matching_submesh_indices(meta, &options.hide_parts);
+        if hidden.is_empty() {
+            eprintln!(
+                "warning: hidden parts {:?} not found in metadata",
+                options.hide_parts
+            );
+        } else {
+            primitives.retain(|p| !hidden.contains(&p.submesh_index));
+        }
+    }
+
     let selected_parts = if let (Some(meta), false) = (&parsed_meta, options.parts.is_empty()) {
         let matching = metadata::matching_submesh_indices(meta, &options.parts);
         if matching.is_empty() {

@@ -468,7 +468,7 @@ impl VulkanRenderer {
         let light_dir = -lighting::sun_direction(light);
 
         // 1. Directional shadow map pass.
-        if matches!(mode, RenderMode::Lit | RenderMode::Shadow | RenderMode::UvGrid) {
+        if matches!(mode, RenderMode::Lit | RenderMode::Shadow | RenderMode::UvGrid | RenderMode::Clay) {
             self.record_shadow_pass(context, commands, light_vp)?;
         }
 
@@ -525,7 +525,10 @@ impl VulkanRenderer {
             RenderMode::WorldY => 3u32,
             RenderMode::UvGrid => 4u32,
             RenderMode::Shadow => 5u32,
+            RenderMode::Clay => 6u32,
         };
+
+        let use_wireframe = wireframe && self.fill_mode_non_solid;
 
         // Draw opaque/mask first, then alpha-blended.
         for pass_blend in [false, true] {
@@ -536,13 +539,13 @@ impl VulkanRenderer {
                 if is_blend != pass_blend {
                     continue;
                 }
-                let double_sided = mat.double_sided || wireframe;
+                let double_sided = mat.double_sided || use_wireframe;
                 let key = MeshPipelineKey {
                     format: target_format,
                     samples,
                     double_sided,
                     blend: is_blend,
-                    wireframe: false,
+                    wireframe: use_wireframe,
                 };
                 let pipeline = self.get_or_create_mesh_pipeline(context, key)?;
                 self.draw_primitive(
@@ -557,33 +560,6 @@ impl VulkanRenderer {
                     camera_pos,
                     world_y_scale,
                     selected_parts.contains(&self.primitives[prim_idx].submesh_index),
-                )?;
-            }
-        }
-
-        // Optional wireframe overlay (when supported by device).
-        if wireframe && self.fill_mode_non_solid {
-            for prim_idx in 0..self.primitives.len() {
-                let key = MeshPipelineKey {
-                    format: target_format,
-                    samples,
-                    double_sided: true,
-                    blend: false,
-                    wireframe: true,
-                };
-                let pipeline = self.get_or_create_mesh_pipeline(context, key)?;
-                self.draw_primitive(
-                    context,
-                    commands,
-                    &pipeline,
-                    prim_idx,
-                    1,
-                    view_proj,
-                    light_vp,
-                    light_dir,
-                    camera_pos,
-                    world_y_scale,
-                    false,
                 )?;
             }
         }

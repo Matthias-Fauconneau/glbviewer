@@ -631,7 +631,7 @@ fn save_ktx2(
         };
 
     let format_str = ktx2_opts.format.as_deref().unwrap_or(match mode {
-        RenderMode::Albedo | RenderMode::Lit | RenderMode::UvGrid => "intel_bc7",
+        RenderMode::Albedo | RenderMode::Lit | RenderMode::UvGrid | RenderMode::Clay => "intel_bc7",
         RenderMode::Normals => "bc5",
         RenderMode::WorldY | RenderMode::Shadow => "bc4",
     });

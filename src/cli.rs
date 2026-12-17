@@ -112,6 +112,8 @@ pub enum RenderMode {
     UvGrid,
     /// Directional sun shadow-map visibility (1.0 in light, 0.0 in shadow).
     Shadow,
+    /// Neutral matte gray clay shading to highlight 3D sculpting volume.
+    Clay,
 }
 
 impl RenderMode {
@@ -129,12 +131,13 @@ impl RenderMode {
             Self::WorldY => "world-y",
             Self::UvGrid => "uv-grid",
             Self::Shadow => "shadow",
+            Self::Clay => "clay",
         }
     }
 
     /// Returns whether this mode's output depends on directional `--light`.
     pub fn uses_light(self) -> bool {
-        matches!(self, Self::Lit | Self::Shadow)
+        matches!(self, Self::Lit | Self::Shadow | Self::Clay)
     }
 }
 
@@ -216,6 +219,7 @@ pub struct CliOptions {
     pub zoom: Option<f32>,
     pub msaa: Option<Msaa>,
     pub parts: Vec<String>,
+    pub hide_parts: Vec<String>,
     pub helpers: bool,
     pub list_parts: bool,
     pub list_joints: bool,
@@ -328,7 +332,7 @@ struct CliArgs {
     #[arg(long = "mode", value_enum, ignore_case = true)]
     mode: Vec<RenderMode>,
 
-    /// Overlay a wireframe mesh over the model (press W in interactive mode to toggle).
+    /// Render the model as a wireframe (press W in interactive mode to toggle).
     #[arg(long)]
     wireframe: bool,
 
@@ -355,6 +359,10 @@ struct CliArgs {
     /// Frame and highlight named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
     #[arg(long = "part", value_name = "NAME", value_delimiter = ',')]
     part: Vec<String>,
+
+    /// Hide named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
+    #[arg(long = "hide-part", value_name = "NAME", value_delimiter = ',')]
+    hide_part: Vec<String>,
 
     /// Draw bounding-box and coordinate-axis visualisation helpers (press H in interactive mode to toggle).
     #[arg(long)]
@@ -471,6 +479,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         zoom: parsed.zoom,
         msaa: parsed.msaa,
         parts: parsed.part,
+        hide_parts: parsed.hide_part,
         helpers: parsed.helpers,
         list_parts: parsed.list_parts,
         list_joints: parsed.list_joints,

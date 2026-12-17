@@ -164,6 +164,11 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         metallic = 0.0;
         roughness = 0.7;
         emissive = vec3<f32>(0.0);
+    } else if (mode == 6u) {
+        albedo = vec3<f32>(0.42, 0.41, 0.39);
+        metallic = 0.0;
+        roughness = 0.52;
+        emissive = vec3<f32>(0.0);
     } else {
         if ((tex_flags & 2u) != 0u) {
             let mr = textureSample(mr_tex, tex_sampler, in.uv);
