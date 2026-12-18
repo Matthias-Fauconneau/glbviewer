@@ -7,13 +7,21 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use vulkano::sync::{self, GpuFuture};
+use glam::Vec3;
+use ui::vulkan::Context;
+use vulkano::{
+    command_buffer::{AutoCommandBufferBuilder, CommandBufferUsage},
+    sync::{self, GpuFuture},
+};
 
 use crate::{
     camera::{self, OrthographicProjection, PerspectiveProjection, Projection, Transform},
-    cli::{CliOptions, Ktx2MipmapFilter, Ktx2Options, RenderMode},
+    cli::{
+        CliOptions, Ktx2MipmapFilter, Ktx2Options, LightAngle, Msaa, RenderMode, RenderSize,
+        ViewAngle,
+    },
     metadata,
-    model::{self, ModelBounds},
+    model::{self, LoadOptions, LoadedModel, ModelBounds},
     renderer::{self, VulkanRenderer},
 };
 
@@ -67,9 +75,211 @@ pub struct SaveJob {
     pub skip_trim: bool,
 }
 
+/// Per-render camera, lighting, and shading options for [`HeadlessRenderer::render`].
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RenderOptions {
+    pub size: RenderSize,
+    pub resolution: Option<u32>,
+    pub view: ViewAngle,
+    pub light: Option<LightAngle>,
+    pub mode: RenderMode,
+    pub wireframe: bool,
+    pub ortho: bool,
+    pub fov: Option<f32>,
+    pub scale: Option<f32>,
+    pub target: Option<Vec3>,
+    pub zoom: Option<f32>,
+    pub msaa: Option<Msaa>,
+}
+
+/// Result of a single [`HeadlessRenderer::render`] call.
+#[derive(Debug, Clone)]
+pub struct RenderOutput {
+    pub image: CapturedImage,
+    pub metadata: Option<RenderMetadata>,
+}
+
+/// Stateful offscreen Vulkan renderer that keeps a model uploaded on the GPU
+/// so callers can render multiple views, lighting angles, and modes without
+/// reloading the model or recreating the Vulkan context.
+pub struct HeadlessRenderer {
+    context: Context,
+    renderer: VulkanRenderer,
+}
+
+impl HeadlessRenderer {
+    /// Loads a glTF/GLB model from `path` and uploads it to a new headless Vulkan context.
+    pub fn load(
+        path: impl AsRef<Path>,
+        options: &LoadOptions,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let loaded = model::load_model(path.as_ref(), options)?;
+        Self::from_loaded(loaded)
+    }
+
+    /// Uploads an already-loaded [`LoadedModel`] to a new headless Vulkan context.
+    pub fn from_loaded(loaded: LoadedModel) -> Result<Self, Box<dyn std::error::Error>> {
+        let (context, mut commands) = renderer::create_headless_context()?;
+        let renderer = VulkanRenderer::new(&context, &mut commands, loaded)?;
+        let init_cmd = commands.build()?;
+        sync::now(context.device.clone())
+            .then_execute(context.queue.clone(), init_cmd)?
+            .then_signal_fence_and_flush()?
+            .wait(None)?;
+        Ok(Self { context, renderer })
+    }
+
+    /// Replaces the currently loaded model on the existing Vulkan context.
+    pub fn upload_model(&mut self, loaded: LoadedModel) -> Result<(), Box<dyn std::error::Error>> {
+        let mut commands = AutoCommandBufferBuilder::primary(
+            self.context.command_buffer_allocator.clone(),
+            self.context.queue.queue_family_index(),
+            CommandBufferUsage::OneTimeSubmit,
+        )?;
+        self.renderer.upload_model(&self.context, &mut commands, loaded)?;
+        let upload_cmd = commands.build()?;
+        sync::now(self.context.device.clone())
+            .then_execute(self.context.queue.clone(), upload_cmd)?
+            .then_signal_fence_and_flush()?
+            .wait(None)?;
+        Ok(())
+    }
+
+    /// Loads a glTF/GLB model from `path` and replaces the model on the existing Vulkan context.
+    pub fn reload(
+        &mut self,
+        path: impl AsRef<Path>,
+        options: &LoadOptions,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let loaded = model::load_model(path.as_ref(), options)?;
+        self.upload_model(loaded)
+    }
+
+    /// Returns the currently uploaded [`LoadedModel`].
+    pub fn model(&self) -> &LoadedModel {
+        self.renderer.model()
+    }
+
+    /// Returns the underlying headless Vulkan [`Context`].
+    pub fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Returns a mutable reference to the underlying [`VulkanRenderer`].
+    pub fn renderer_mut(&mut self) -> &mut VulkanRenderer {
+        &mut self.renderer
+    }
+
+    /// Renders the currently loaded model with the given camera, lighting, and shading options.
+    pub fn render(
+        &mut self,
+        options: &RenderOptions,
+    ) -> Result<RenderOutput, Box<dyn std::error::Error>> {
+        let bounds = self.renderer.model().bounds.unwrap_or(ModelBounds {
+            center: Vec3::ZERO,
+            radius: 1.0,
+        });
+        let points = &self.renderer.model().points.0;
+        let selected_parts = self.renderer.model().selected_parts.clone();
+        let world_y_scale = options.scale.unwrap_or(1.0);
+        let base_fov = camera::base_fov_from_deg(options.fov);
+
+        let mut transform = Transform::default();
+        let mut projection = if options.ortho {
+            Projection::Orthographic(OrthographicProjection::default())
+        } else {
+            Projection::Perspective(PerspectiveProjection {
+                fov: base_fov,
+                ..Default::default()
+            })
+        };
+
+        let (width, height, metadata) = if let Some(base_res) = options.resolution {
+            let fit = camera::compute_ortho_fit(
+                points,
+                options.view.camera_rotation(),
+                base_res,
+                options.scale,
+            );
+            camera::frame_camera_for_ortho_fit(
+                &bounds,
+                &mut transform,
+                &mut projection,
+                options.view.camera_rotation(),
+                &fit,
+            );
+            (
+                fit.width,
+                fit.height,
+                Some(RenderMetadata {
+                    width: fit.width,
+                    height: fit.height,
+                    base_resolution: fit.base_resolution,
+                    center_offset_px: fit.center_offset_px,
+                }),
+            )
+        } else {
+            camera::reset_projection_zoom(&mut projection, base_fov);
+            if !points.is_empty() && options.target.is_none() {
+                camera::frame_camera_tight_fit(
+                    &bounds,
+                    points,
+                    &mut transform,
+                    &mut projection,
+                    options.view.camera_rotation(),
+                    options.size,
+                    options.scale,
+                );
+            } else {
+                camera::frame_camera_for_rotation(
+                    &bounds,
+                    &mut transform,
+                    &mut projection,
+                    options.view.camera_rotation(),
+                    options.size,
+                    options.scale,
+                );
+            }
+            camera::apply_target_and_zoom(
+                &bounds,
+                &mut transform,
+                &mut projection,
+                options.target,
+                options.zoom,
+                base_fov,
+            );
+            (options.size.width, options.size.height, None)
+        };
+
+        let aspect = width as f32 / height.max(1) as f32;
+        let view_mat = transform.view_matrix();
+        let view_proj = projection.matrix(aspect) * view_mat;
+        let msaa = camera::effective_msaa(options.mode, options.msaa);
+
+        let image = self.renderer.render_offscreen(
+            &self.context,
+            width,
+            height,
+            msaa,
+            options.mode,
+            view_proj,
+            view_mat,
+            transform.translation,
+            options.light,
+            world_y_scale,
+            &selected_parts,
+            options.wireframe,
+            &[],
+        )?;
+
+        Ok(RenderOutput { image, metadata })
+    }
+}
+
 pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Error>> {
     let model_path = PathBuf::from(&options.model.dir).join(&options.model.file);
-    let loaded = model::load_model(&model_path, options)?;
+    let load_options = LoadOptions::from(options);
+    let loaded = model::load_model(&model_path, &load_options)?;
 
     if options.list_parts {
         if let Some(meta) = &loaded.metadata {
@@ -100,112 +310,28 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
         }
     }
 
-    let (context, mut commands) = renderer::create_headless_context()?;
-    let mut vk_renderer = VulkanRenderer::new(&context, &mut commands, loaded)?;
-    let init_cmd = commands.build()?;
-    sync::now(context.device.clone())
-        .then_execute(context.queue.clone(), init_cmd)?
-        .then_signal_fence_and_flush()?
-        .wait(None)?;
-
-    let bounds = vk_renderer.model().bounds.unwrap_or(ModelBounds {
-        center: glam::Vec3::ZERO,
-        radius: 1.0,
-    });
-    let points = vk_renderer.model().points.0.clone();
-    let selected_parts = vk_renderer.model().selected_parts.clone();
-    let world_y_scale = options.scale.unwrap_or(1.0);
-    let base_fov = camera::base_fov(Some(options));
+    let mut headless = HeadlessRenderer::from_loaded(loaded)?;
 
     let mut sheet_images: Vec<CapturedImage> = Vec::new();
     for pass in &options.passes {
-        let mut transform = Transform::default();
-        let mut projection = if options.ortho {
-            Projection::Orthographic(OrthographicProjection::default())
-        } else {
-            Projection::Perspective(PerspectiveProjection {
-                fov: base_fov,
-                ..Default::default()
-            })
+        let render_opts = RenderOptions {
+            size: options.size,
+            resolution: options.resolution,
+            view: pass.view,
+            light: pass.light,
+            mode: pass.mode,
+            wireframe: options.wireframe,
+            ortho: options.ortho,
+            fov: options.fov,
+            scale: options.scale,
+            target: options.target,
+            zoom: options.zoom,
+            msaa: options.msaa,
         };
-
-        let (width, height, current_meta) = if let Some(base_res) = options.resolution {
-            let fit = camera::compute_ortho_fit(
-                &points,
-                pass.view.camera_rotation(),
-                base_res,
-                options.scale,
-            );
-            camera::frame_camera_for_ortho_fit(
-                &bounds,
-                &mut transform,
-                &mut projection,
-                pass.view.camera_rotation(),
-                &fit,
-            );
-            (
-                fit.width,
-                fit.height,
-                Some(RenderMetadata {
-                    width: fit.width,
-                    height: fit.height,
-                    base_resolution: fit.base_resolution,
-                    center_offset_px: fit.center_offset_px,
-                }),
-            )
-        } else {
-            camera::reset_projection_zoom(&mut projection, base_fov);
-            if !points.is_empty() && options.target.is_none() {
-                camera::frame_camera_tight_fit(
-                    &bounds,
-                    &points,
-                    &mut transform,
-                    &mut projection,
-                    pass.view.camera_rotation(),
-                    options.size,
-                    options.scale,
-                );
-            } else {
-                camera::frame_camera_for_rotation(
-                    &bounds,
-                    &mut transform,
-                    &mut projection,
-                    pass.view.camera_rotation(),
-                    options.size,
-                    options.scale,
-                );
-            }
-            camera::apply_target_and_zoom(
-                &bounds,
-                &mut transform,
-                &mut projection,
-                options.target,
-                options.zoom,
-                base_fov,
-            );
-            (options.size.width, options.size.height, None)
-        };
-
-        let aspect = width as f32 / height.max(1) as f32;
-        let view_mat = transform.view_matrix();
-        let view_proj = projection.matrix(aspect) * view_mat;
-        let msaa = camera::effective_msaa(pass.mode, options.msaa);
-
-        let captured = vk_renderer.render_offscreen(
-            &context,
-            width,
-            height,
-            msaa,
-            pass.mode,
-            view_proj,
-            view_mat,
-            transform.translation,
-            pass.light,
-            world_y_scale,
-            &selected_parts,
-            options.wireframe,
-            &[],
-        )?;
+        let RenderOutput {
+            image: captured,
+            metadata: current_meta,
+        } = headless.render(&render_opts)?;
 
         if options.sheet {
             let (mut trimmed, _) = trim_image(&captured, current_meta);

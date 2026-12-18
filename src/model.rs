@@ -12,7 +12,7 @@ use base64::Engine;
 use glam::{Mat3, Mat4, Quat, Vec3};
 
 use crate::{
-    cli::CliOptions,
+    cli::{CliOptions, JointPose},
     metadata::{self, UlamMetadata},
     texture_ext,
 };
@@ -129,7 +129,27 @@ pub struct LoadedModel {
     pub selected_parts: Vec<usize>,
 }
 
-pub fn load_model(path: &Path, options: &CliOptions) -> Result<LoadedModel, String> {
+/// Options controlling how a glTF/GLB model is loaded and prepared.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LoadOptions {
+    pub poses: Vec<JointPose>,
+    pub parts: Vec<String>,
+    pub frame_parts: Vec<String>,
+    pub hide_parts: Vec<String>,
+}
+
+impl From<&CliOptions> for LoadOptions {
+    fn from(options: &CliOptions) -> Self {
+        Self {
+            poses: options.poses.clone(),
+            parts: options.parts.clone(),
+            frame_parts: options.frame_parts.clone(),
+            hide_parts: options.hide_parts.clone(),
+        }
+    }
+}
+
+pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, String> {
     let raw = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let patched = texture_ext::patch_gltf_bytes(path, raw);
     let gltf = gltf::Gltf::from_slice(&patched)

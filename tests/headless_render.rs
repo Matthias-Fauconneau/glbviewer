@@ -555,3 +555,50 @@ fn renders_the_example_cube_wireframe_without_solid_fill() {
 
     std::fs::remove_file(output).unwrap();
 }
+
+#[test]
+fn library_loads_example_cube_model_once() {
+    let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let loaded = glbviewer::load_model(&model_path, &glbviewer::LoadOptions::default())
+        .expect("load cube.gltf via library API");
+    assert_eq!(loaded.primitives.len(), 1);
+    assert!(loaded.bounds.is_some());
+}
+
+#[test]
+#[ignore = "requires a working GPU or software graphics adapter"]
+fn library_renders_multiple_times_while_loading_once() {
+    let model_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/cube.gltf");
+    let mut renderer =
+        glbviewer::HeadlessRenderer::load(&model_path, &glbviewer::LoadOptions::default())
+            .expect("load model into HeadlessRenderer");
+
+    let lit = renderer
+        .render(&glbviewer::RenderOptions {
+            size: glbviewer::RenderSize {
+                width: 160,
+                height: 120,
+            },
+            mode: glbviewer::RenderMode::Lit,
+            ..Default::default()
+        })
+        .expect("render lit pass");
+    assert_eq!(lit.image.width(), 160);
+    assert_eq!(lit.image.height(), 120);
+    assert_eq!(lit.image.format, glbviewer::CaptureFormat::Rgba8UnormSrgb);
+
+    let normals = renderer
+        .render(&glbviewer::RenderOptions {
+            size: glbviewer::RenderSize {
+                width: 160,
+                height: 120,
+            },
+            view: glbviewer::ViewAngle::ISOMETRIC,
+            mode: glbviewer::RenderMode::Normals,
+            ..Default::default()
+        })
+        .expect("render normals pass");
+    assert_eq!(normals.image.width(), 160);
+    assert_eq!(normals.image.height(), 120);
+    assert_eq!(normals.image.format, glbviewer::CaptureFormat::Rgba16Float);
+}

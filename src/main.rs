@@ -1,11 +1,9 @@
-#![feature(slice_from_ptr_range)]
-
 //! A minimal glTF/GLB viewer: `glbviewer <path/to/model.glb>`.
 
 use std::{
     path::PathBuf,
     process::ExitCode,
-    sync::mpsc,
+    sync::{Arc, mpsc},
     time::Duration,
 };
 
@@ -15,19 +13,15 @@ use ui::{
     Commands, Context, Event, EventContext, ImageView, Result as UiResult, Widget, int2, size,
 };
 
-mod camera;
-mod cli;
 mod controls;
-mod lighting;
-mod metadata;
-mod model;
-mod render;
-mod renderer;
-mod texture_ext;
-mod uv_grid;
 
 use controls::ViewerState;
-use renderer::{LineVertex, VulkanRenderer};
+use glbviewer::{
+    camera, cli, metadata,
+    model::{self, LoadOptions},
+    render,
+    renderer::{LineVertex, VulkanRenderer},
+};
 
 struct ViewerWidget {
     renderer: VulkanRenderer,
@@ -141,7 +135,8 @@ impl Widget for ViewerWidget {
                     changed = true;
                 }
                 if changed {
-                    match model::load_model(&self.model_path, &self.state.options) {
+                    let load_options = LoadOptions::from(&self.state.options);
+                    match model::load_model(&self.model_path, &load_options) {
                         Ok(loaded) => {
                             self.state.bounds = loaded.bounds;
                             self.state.selected_parts = loaded.selected_parts.clone();
@@ -266,8 +261,6 @@ impl Widget for ViewerWidget {
     }
 }
 
-use std::sync::Arc;
-
 fn main() -> ExitCode {
     let options = match cli::parse(std::env::args_os().skip(1)) {
         Ok(options) => options,
@@ -323,7 +316,8 @@ fn main() -> ExitCode {
         trigger,
         &title,
         Box::new(move |context, commands| {
-            let loaded = model::load_model(&model_path, &options)
+            let load_options = LoadOptions::from(&options);
+            let loaded = model::load_model(&model_path, &load_options)
                 .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
             let state = ViewerState::new(
                 options,

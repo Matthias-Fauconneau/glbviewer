@@ -235,10 +235,12 @@ impl Default for Zoom {
 
 /// Returns the configured vertical field of view in radians, defaulting to [`FOV`].
 pub fn base_fov(options: Option<&CliOptions>) -> f32 {
-    options
-        .and_then(|options| options.fov)
-        .map(f32::to_radians)
-        .unwrap_or(FOV)
+    base_fov_from_deg(options.and_then(|options| options.fov))
+}
+
+/// Returns the vertical field of view in radians for an optional degree value, defaulting to [`FOV`].
+pub fn base_fov_from_deg(fov_deg: Option<f32>) -> f32 {
+    fov_deg.map(f32::to_radians).unwrap_or(FOV)
 }
 
 pub fn initial_camera(options: Option<&CliOptions>) -> (Transform, Projection, Zoom) {
