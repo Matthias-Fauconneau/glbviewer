@@ -205,6 +205,7 @@ pub fn create_headless_context() -> Result<(Context, Commands), Box<dyn std::err
             enabled_features: &DeviceFeatures {
                 dynamic_rendering: true,
                 fill_mode_non_solid: supported.fill_mode_non_solid,
+                alpha_to_one: supported.alpha_to_one,
                 ..default()
             },
             ..default()
@@ -274,6 +275,7 @@ pub struct VulkanRenderer {
     msaa_cache: HashMap<(u32, u32, Format, SampleCount), (Arc<ImageView>, Arc<ImageView>)>,
     depth_cache: HashMap<(u32, u32, SampleCount), Arc<ImageView>>,
     fill_mode_non_solid: bool,
+    alpha_to_one: bool,
 }
 
 impl VulkanRenderer {
@@ -390,6 +392,7 @@ impl VulkanRenderer {
             msaa_cache: HashMap::new(),
             depth_cache: HashMap::new(),
             fill_mode_non_solid: context.device.enabled_features().fill_mode_non_solid,
+            alpha_to_one: context.device.enabled_features().alpha_to_one,
         };
         renderer.upload_model(context, commands, model)?;
         Ok(renderer)
@@ -1184,6 +1187,7 @@ impl VulkanRenderer {
                 multisample_state: Some(&MultisampleState {
                     rasterization_samples: key.samples,
                     alpha_to_coverage_enable: key.alpha_to_coverage,
+                    alpha_to_one_enable: key.alpha_to_coverage && self.alpha_to_one,
                     ..default()
                 }),
                 color_blend_state: Some(&ColorBlendState {

@@ -123,10 +123,6 @@ fn visibility_ashikhmin(n_dot_v: f32, n_dot_l: f32) -> f32 {
     return 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v) + 1e-5);
 }
 
-fn interleaved_gradient_noise(pixel_pos: vec2<f32>) -> f32 {
-    return fract(52.9829189 * fract(dot(pixel_pos, vec2<f32>(0.06711056, 0.00583715))));
-}
-
 fn tonemap(stimulus: vec3<f32>) -> vec3<f32> {
     let s = max(stimulus, vec3<f32>(0.0));
     let uv = (s / (s + 1.0)) * (47.0 / 48.0) + (0.5 / 48.0);
@@ -185,16 +181,13 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     if (alpha_mode == 2u) {
         out_alpha = base.a;
     } else if (alpha_mode == 1u && use_a2c) {
-        // Keep crisp derivative-based A2C on normal cutouts; soften and dither the transition
-        // band on sheen-bearing masked shells so dense layered fur avoids concentric banding.
+        // Use derivative-based alpha-to-coverage without pixel dithering so layered masked
+        // fur shells stay smooth along grazing-angle silhouettes.
         let raw_sheen = max(u.sheen_params.r, max(u.sheen_params.g, u.sheen_params.b));
         let soft_factor = smoothstep(0.0, 0.18, raw_sheen);
         let alpha_fw = max(fwidth(base.a), 1e-4);
-        let aa_width = max(alpha_fw * mix(1.0, 1.65, soft_factor), mix(1e-4, 0.12, soft_factor));
-        let coverage = clamp((base.a - u.emissive_and_cutoff.w) / aa_width + 0.5, 0.0, 1.0);
-        let dither = (interleaved_gradient_noise(in.clip_pos.xy) - 0.5) * (0.45 * soft_factor);
-        let band_weight = 4.0 * coverage * (1.0 - coverage);
-        out_alpha = clamp(coverage + dither * band_weight, 0.0, 1.0);
+        let aa_width = max(alpha_fw * mix(1.0, 1.5, soft_factor), mix(1e-4, 0.08, soft_factor));
+        out_alpha = clamp((base.a - u.emissive_and_cutoff.w) / aa_width + 0.5, 0.0, 1.0);
     }
 
     if (mode == 2u) {
