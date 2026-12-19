@@ -229,6 +229,7 @@ struct GpuPrimitive {
     index_buffer: Subbuffer<[u32]>,
     index_count: u32,
     transform: Mat4,
+    world_center: Vec3,
     material_index: usize,
     submesh_index: usize,
 }
@@ -239,6 +240,7 @@ struct MeshPipelineKey {
     samples: SampleCount,
     double_sided: bool,
     blend: bool,
+    alpha_to_coverage: bool,
     wireframe: bool,
 }
 
@@ -399,14 +401,29 @@ impl VulkanRenderer {
         commands: &mut Commands,
         model: LoadedModel,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        let mut mask_cutoff_for_tex: Vec<Option<f32>> = vec![None; model.textures.len()];
+        for mat in &model.materials {
+            if mat.alpha_mode == AlphaMode::Mask
+                && let Some(tex_idx) = mat.base_color_texture
+                && let Some(slot) = mask_cutoff_for_tex.get_mut(tex_idx)
+            {
+                *slot = Some(mat.alpha_cutoff);
+            }
+        }
         let mut gpu_textures = Vec::with_capacity(model.textures.len());
-        for tex in &model.textures {
+        for (tex_idx, tex) in model.textures.iter().enumerate() {
             let fmt = if tex.srgb {
                 Format::R8G8B8A8_SRGB
             } else {
                 Format::R8G8B8A8_UNORM
             };
-            gpu_textures.push(upload_texture_data(context, commands, tex, fmt)?);
+            gpu_textures.push(upload_texture_data(
+                context,
+                commands,
+                tex,
+                fmt,
+                mask_cutoff_for_tex[tex_idx],
+            )?);
         }
 
         let mut gpu_prims = Vec::with_capacity(model.primitives.len());
@@ -426,11 +443,22 @@ impl VulkanRenderer {
                 BufferUsage::INDEX_BUFFER,
                 prim.indices.iter().copied(),
             )?;
+            let center_local = if prim.positions.is_empty() {
+                Vec3::ZERO
+            } else {
+                let mut sum = Vec3::ZERO;
+                for p in &prim.positions {
+                    sum += Vec3::from_array(*p);
+                }
+                sum / prim.positions.len() as f32
+            };
+            let world_center = prim.transform.transform_point3(center_local);
             gpu_prims.push(GpuPrimitive {
                 vertex_buffer,
                 index_buffer,
                 index_count: prim.indices.len() as u32,
                 transform: prim.transform,
+                world_center,
                 material_index: prim.material_index,
                 submesh_index: prim.submesh_index,
             });
@@ -534,21 +562,42 @@ impl VulkanRenderer {
 
         let use_wireframe = wireframe && self.fill_mode_non_solid;
 
-        // Draw opaque/mask first, then alpha-blended.
+        // Draw opaque/mask first, then alpha-blended sorted back-to-front (preserving
+        // authored inner-to-outer order when centers coincide, e.g. concentric fur shells).
         for pass_blend in [false, true] {
-            for prim_idx in 0..self.primitives.len() {
+            let mut order: Vec<usize> = (0..self.primitives.len())
+                .filter(|&prim_idx| {
+                    let mat_idx = self.primitives[prim_idx].material_index;
+                    let is_blend = self.model_data.materials[mat_idx].alpha_mode == AlphaMode::Blend;
+                    is_blend == pass_blend
+                })
+                .collect();
+            if pass_blend && order.len() > 1 {
+                order.sort_by(|&a, &b| {
+                    let da = self.primitives[a].world_center.distance_squared(camera_pos);
+                    let db = self.primitives[b].world_center.distance_squared(camera_pos);
+                    const CENTER_EPS_SQ: f32 = 1e-4;
+                    if (da - db).abs() <= CENTER_EPS_SQ {
+                        a.cmp(&b)
+                    } else {
+                        db.total_cmp(&da)
+                    }
+                });
+            }
+            for prim_idx in order {
                 let mat_idx = self.primitives[prim_idx].material_index;
                 let mat = &self.model_data.materials[mat_idx];
                 let is_blend = mat.alpha_mode == AlphaMode::Blend;
-                if is_blend != pass_blend {
-                    continue;
-                }
+                let alpha_to_coverage = mat.alpha_mode == AlphaMode::Mask
+                    && samples != SampleCount::Sample1
+                    && !use_wireframe;
                 let double_sided = mat.double_sided || use_wireframe;
                 let key = MeshPipelineKey {
                     format: target_format,
                     samples,
                     double_sided,
                     blend: is_blend,
+                    alpha_to_coverage,
                     wireframe: use_wireframe,
                 };
                 let pipeline = self.get_or_create_mesh_pipeline(context, key)?;
@@ -565,6 +614,7 @@ impl VulkanRenderer {
                     camera_pos,
                     world_y_scale,
                     selected_parts.contains(&self.primitives[prim_idx].submesh_index),
+                    alpha_to_coverage,
                 )?;
             }
         }
@@ -631,6 +681,7 @@ impl VulkanRenderer {
         camera_pos: Vec3,
         world_y_scale: f32,
         selected: bool,
+        alpha_to_coverage: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let prim = &self.primitives[prim_idx];
         let mat = &self.model_data.materials[prim.material_index];
@@ -649,6 +700,9 @@ impl VulkanRenderer {
         }
         if mat.occlusion_texture.is_some() {
             tex_flags |= 16;
+        }
+        if alpha_to_coverage {
+            tex_flags |= 32;
         }
         let alpha_mode_id = match mat.alpha_mode {
             AlphaMode::Opaque => 0u32,
@@ -905,7 +959,9 @@ impl VulkanRenderer {
             width,
             height,
             msaa,
-            camera::clear_color_for_mode(mode),
+            // Clear offscreen targets to transparent black so translucent/MSAA edge pixels
+            // remain uncontaminated before straight-alpha un-premultiplication.
+            [0.0, 0.0, 0.0, 0.0],
             mode,
             view_proj,
             view,
@@ -926,7 +982,10 @@ impl VulkanRenderer {
             .then_signal_fence_and_flush()?
             .wait(None)?;
 
-        let data = readback_buf.read()?.to_vec();
+        let mut data = readback_buf.read()?.to_vec();
+        if cap_format == CaptureFormat::Rgba8UnormSrgb {
+            unpremultiply_rgba8_srgb(&mut data);
+        }
         Ok(CapturedImage {
             width,
             height,
@@ -1050,6 +1109,7 @@ impl VulkanRenderer {
                 }),
                 multisample_state: Some(&MultisampleState {
                     rasterization_samples: key.samples,
+                    alpha_to_coverage_enable: key.alpha_to_coverage,
                     ..default()
                 }),
                 color_blend_state: Some(&ColorBlendState {
@@ -1129,6 +1189,39 @@ impl VulkanRenderer {
         )?;
         self.lines_pipelines.insert(key, pipeline.clone());
         Ok(pipeline)
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn linear_to_srgb(c: f32) -> f32 {
+    let c = c.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+/// Converts premultiplied RGBA8 sRGB (produced by linear blending / MSAA resolve against
+/// transparent black) back to straight-alpha RGBA8 sRGB for PNG/KTX2 export.
+fn unpremultiply_rgba8_srgb(data: &mut [u8]) {
+    for px in data.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 || a == 255 {
+            continue;
+        }
+        let inv_a = 255.0 / a as f32;
+        for ch in &mut px[..3] {
+            let lin = srgb_to_linear(*ch as f32 / 255.0) * inv_a;
+            *ch = (linear_to_srgb(lin) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
     }
 }
 
@@ -1228,8 +1321,17 @@ fn upload_texture_data(
     commands: &mut Commands,
     tex: &TextureData,
     format: Format,
+    coverage_cutoff: Option<f32>,
 ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
-    upload_rgba8_texture(context, commands, tex.width, tex.height, &tex.rgba8, format)
+    upload_rgba8_texture_with_mips(
+        context,
+        commands,
+        tex.width,
+        tex.height,
+        &tex.rgba8,
+        format,
+        coverage_cutoff,
+    )
 }
 
 fn upload_rgba8_texture(
@@ -1240,20 +1342,135 @@ fn upload_rgba8_texture(
     rgba8: &[u8],
     format: Format,
 ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+    upload_rgba8_texture_with_mips(context, commands, width, height, rgba8, format, None)
+}
+
+fn compute_alpha_coverage(rgba: &[u8], cutoff_u8: f32) -> f32 {
+    let mut covered = 0u64;
+    let total = (rgba.len() / 4).max(1) as u64;
+    for px in rgba.chunks_exact(4) {
+        if (px[3] as f32) >= cutoff_u8 {
+            covered += 1;
+        }
+    }
+    covered as f32 / total as f32
+}
+
+/// Scales alpha in `rgba` so the fraction of texels `>= cutoff` matches `target_coverage`.
+fn preserve_alpha_coverage(rgba: &mut [u8], cutoff: f32, target_coverage: f32) {
+    let cutoff_u8 = (cutoff.clamp(0.0, 1.0) * 255.0).clamp(1.0, 254.0);
+    if target_coverage <= 0.0 || target_coverage >= 1.0 {
+        return;
+    }
+    let mut lo = 0.25f32;
+    let mut hi = 4.0f32;
+    for _ in 0..12 {
+        let mid = 0.5 * (lo + hi);
+        let mut covered = 0u64;
+        for px in rgba.chunks_exact(4) {
+            if ((px[3] as f32) * mid).min(255.0) >= cutoff_u8 {
+                covered += 1;
+            }
+        }
+        let cov = covered as f32 / (rgba.len() / 4).max(1) as f32;
+        if cov < target_coverage {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let scale = 0.5 * (lo + hi);
+    for px in rgba.chunks_exact_mut(4) {
+        px[3] = ((px[3] as f32) * scale).round().clamp(0.0, 255.0) as u8;
+    }
+}
+
+fn downsample_rgba8_mip(src: &[u8], src_w: u32, src_h: u32, is_srgb: bool, alpha_weight: bool) -> (u32, u32, Vec<u8>) {
+    let dst_w = (src_w / 2).max(1);
+    let dst_h = (src_h / 2).max(1);
+    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    for dy in 0..dst_h {
+        for dx in 0..dst_w {
+            let mut rgb = [0.0f32; 3];
+            let mut a_sum = 0.0f32;
+            let mut w_sum = 0.0f32;
+            let mut count = 0.0f32;
+            for oy in 0..2 {
+                for ox in 0..2 {
+                    let sx = (dx * 2 + ox).min(src_w - 1);
+                    let sy = (dy * 2 + oy).min(src_h - 1);
+                    let si = ((sy * src_w + sx) as usize) * 4;
+                    let a = src[si + 3] as f32 / 255.0;
+                    let w = if alpha_weight { a } else { 1.0 };
+                    for c in 0..3 {
+                        let v = src[si + c] as f32 / 255.0;
+                        let lin = if is_srgb { srgb_to_linear(v) } else { v };
+                        rgb[c] += lin * w;
+                    }
+                    a_sum += a;
+                    w_sum += w;
+                    count += 1.0;
+                }
+            }
+            let di = ((dy * dst_w + dx) as usize) * 4;
+            let inv_w = if w_sum > 1e-6 { 1.0 / w_sum } else { 0.0 };
+            for c in 0..3 {
+                let avg = if w_sum > 1e-6 { rgb[c] * inv_w } else { 0.0 };
+                let out = if is_srgb { linear_to_srgb(avg) } else { avg };
+                dst[di + c] = (out * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+            dst[di + 3] = ((a_sum / count) * 255.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (dst_w, dst_h, dst)
+}
+
+fn upload_rgba8_texture_with_mips(
+    context: &Context,
+    commands: &mut Commands,
+    width: u32,
+    height: u32,
+    rgba8: &[u8],
+    format: Format,
+    coverage_cutoff: Option<f32>,
+) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+    let w0 = width.max(1);
+    let h0 = height.max(1);
+    let is_srgb = matches!(format, Format::R8G8B8A8_SRGB);
+    let target_cov = coverage_cutoff.map(|c| compute_alpha_coverage(rgba8, c.clamp(0.0, 1.0) * 255.0));
+
+    let mut mips: Vec<(u32, u32, Vec<u8>)> = vec![(w0, h0, rgba8.to_vec())];
+    while let Some(&(mw, mh, _)) = mips.last() {
+        if mw <= 1 && mh <= 1 {
+            break;
+        }
+        let prev = mips.last().unwrap();
+        let (nw, nh, mut next) = downsample_rgba8_mip(&prev.2, prev.0, prev.1, is_srgb, coverage_cutoff.is_some());
+        if let (Some(cutoff), Some(cov)) = (coverage_cutoff, target_cov) {
+            preserve_alpha_coverage(&mut next, cutoff, cov);
+        }
+        mips.push((nw, nh, next));
+    }
+
     let image = Image::new(
         &context.memory_allocator,
         &ImageCreateInfo {
             image_type: ImageType::Dim2d,
             format,
-            extent: [width.max(1), height.max(1), 1],
+            extent: [w0, h0, 1],
+            mip_levels: mips.len() as u32,
             usage: ImageUsage::TRANSFER_DST | ImageUsage::SAMPLED,
             ..default()
         },
         &default(),
     )?;
-    let buf = from_iter(context, BufferUsage::TRANSFER_SRC, rgba8.iter().copied())?;
-    let mut copy = CopyBufferToImageInfo::new(buf, image.clone());
-    copy.regions[0].image_subresource.layer_count = Some(1);
-    commands.copy_buffer_to_image(copy)?;
+    for (level, (mw, mh, data)) in mips.into_iter().enumerate() {
+        let buf = from_iter(context, BufferUsage::TRANSFER_SRC, data)?;
+        let mut copy = CopyBufferToImageInfo::new(buf, image.clone());
+        copy.regions[0].image_subresource.mip_level = level as u32;
+        copy.regions[0].image_subresource.layer_count = Some(1);
+        copy.regions[0].image_extent = [mw, mh, 1];
+        commands.copy_buffer_to_image(copy)?;
+    }
     Ok(ImageView::new_default(&image)?)
 }

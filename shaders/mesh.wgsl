@@ -155,10 +155,17 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         base = base * textureSample(base_color_tex, tex_sampler, in.uv);
     }
 
-    if (alpha_mode == 1u && base.a < u.emissive_and_cutoff.w) {
+    let use_a2c = (tex_flags & 32u) != 0u;
+    if (alpha_mode == 1u && !use_a2c && base.a < u.emissive_and_cutoff.w) {
         discard;
     }
-    let out_alpha = select(1.0, base.a, alpha_mode == 2u);
+    var out_alpha = 1.0;
+    if (alpha_mode == 2u) {
+        out_alpha = base.a;
+    } else if (alpha_mode == 1u && use_a2c) {
+        // Sharpen alpha around cutoff using screen-space derivatives so A2C keeps crisp silhouette coverage.
+        out_alpha = clamp((base.a - u.emissive_and_cutoff.w) / max(fwidth(base.a), 1e-4) + 0.5, 0.0, 1.0);
+    }
 
     if (mode == 1u) {
         return vec4<f32>(base.rgb, out_alpha);
