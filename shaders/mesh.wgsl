@@ -9,6 +9,8 @@ struct Uniforms {
     light_dir_and_ambient: vec4<f32>,
     camera_pos_and_y_scale: vec4<f32>,
     pbr_params: vec4<f32>,
+    sheen_params: vec4<f32>,
+    anisotropy_params: vec4<f32>,
     lighting_params: vec4<f32>,
     flags: vec4<u32>,
 };
@@ -80,6 +82,51 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (1.0 - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+fn distribution_ggx_aniso(
+    n_dot_h: f32,
+    t_dot_h: f32,
+    b_dot_h: f32,
+    alpha_t: f32,
+    alpha_b: f32,
+) -> f32 {
+    let a2 = alpha_t * alpha_b;
+    let f = vec3<f32>(alpha_b * t_dot_h, alpha_t * b_dot_h, a2 * n_dot_h);
+    let w2 = a2 / max(dot(f, f), 1e-6);
+    return a2 * w2 * w2 / PI;
+}
+
+fn visibility_smith_ggx_correlated_aniso(
+    alpha_t: f32,
+    alpha_b: f32,
+    t_dot_v: f32,
+    b_dot_v: f32,
+    t_dot_l: f32,
+    b_dot_l: f32,
+    n_dot_v: f32,
+    n_dot_l: f32,
+) -> f32 {
+    let lambda_v = n_dot_l * length(vec3<f32>(alpha_t * t_dot_v, alpha_b * b_dot_v, n_dot_v));
+    let lambda_l = n_dot_v * length(vec3<f32>(alpha_t * t_dot_l, alpha_b * b_dot_l, n_dot_l));
+    return 0.5 / max(lambda_v + lambda_l, 1e-5);
+}
+
+fn distribution_charlie(sheen_roughness: f32, n_dot_h: f32) -> f32 {
+    let r = max(sheen_roughness, 0.07);
+    let alpha = r * r;
+    let inv_alpha = 1.0 / alpha;
+    let cos2h = n_dot_h * n_dot_h;
+    let sin2h = max(1.0 - cos2h, 0.0078125);
+    return (2.0 + inv_alpha) * pow(sin2h, inv_alpha * 0.5) / (2.0 * PI);
+}
+
+fn visibility_ashikhmin(n_dot_v: f32, n_dot_l: f32) -> f32 {
+    return 1.0 / (4.0 * (n_dot_l + n_dot_v - n_dot_l * n_dot_v) + 1e-5);
+}
+
+fn interleaved_gradient_noise(pixel_pos: vec2<f32>) -> f32 {
+    return fract(52.9829189 * fract(dot(pixel_pos, vec2<f32>(0.06711056, 0.00583715))));
+}
+
 fn tonemap(stimulus: vec3<f32>) -> vec3<f32> {
     let s = max(stimulus, vec3<f32>(0.0));
     let uv = (s / (s + 1.0)) * (47.0 / 48.0) + (0.5 / 48.0);
@@ -138,8 +185,16 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     if (alpha_mode == 2u) {
         out_alpha = base.a;
     } else if (alpha_mode == 1u && use_a2c) {
-        // Sharpen alpha around cutoff using screen-space derivatives so A2C keeps crisp silhouette coverage.
-        out_alpha = clamp((base.a - u.emissive_and_cutoff.w) / max(fwidth(base.a), 1e-4) + 0.5, 0.0, 1.0);
+        // Keep crisp derivative-based A2C on normal cutouts; soften and dither the transition
+        // band on sheen-bearing masked shells so dense layered fur avoids concentric banding.
+        let raw_sheen = max(u.sheen_params.r, max(u.sheen_params.g, u.sheen_params.b));
+        let soft_factor = smoothstep(0.0, 0.18, raw_sheen);
+        let alpha_fw = max(fwidth(base.a), 1e-4);
+        let aa_width = max(alpha_fw * mix(1.0, 1.65, soft_factor), mix(1e-4, 0.12, soft_factor));
+        let coverage = clamp((base.a - u.emissive_and_cutoff.w) / aa_width + 0.5, 0.0, 1.0);
+        let dither = (interleaved_gradient_noise(in.clip_pos.xy) - 0.5) * (0.45 * soft_factor);
+        let band_weight = 4.0 * coverage * (1.0 - coverage);
+        out_alpha = clamp(coverage + dither * band_weight, 0.0, 1.0);
     }
 
     if (mode == 2u) {
@@ -223,17 +278,88 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let n_dot_h = max(dot(n, half_vec), 0.0);
     let h_dot_v = max(dot(half_vec, view_dir), 0.0);
 
-    let ndf = distribution_ggx(n_dot_h, roughness);
-    let g = geometry_smith(n_dot_v, n_dot_l, roughness);
     let f = fresnel_schlick(h_dot_v, f0);
 
-    let specular = (ndf * g * f) / (4.0 * n_dot_v * n_dot_l + 1e-4);
+    var specular = vec3<f32>(0.0);
+    let aniso_strength = select(0.0, u.anisotropy_params.x, mode == 0u);
+    if (aniso_strength > 0.0) {
+        let t_raw = in.world_tangent.xyz;
+        var tangent_base: vec3<f32>;
+        if (dot(t_raw - n * dot(n, t_raw), t_raw - n * dot(n, t_raw)) > 1e-6) {
+            tangent_base = normalize(t_raw - n * dot(n, t_raw));
+        } else {
+            let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.99);
+            tangent_base = normalize(cross(up, n));
+        }
+        let bitangent_base = normalize(cross(n, tangent_base) * select(1.0, in.world_tangent.w, abs(in.world_tangent.w) > 0.5));
+        let aniso_rot = u.anisotropy_params.y;
+        let cos_r = cos(aniso_rot);
+        let sin_r = sin(aniso_rot);
+        let aniso_t = tangent_base * cos_r + bitangent_base * sin_r;
+        let aniso_b = -tangent_base * sin_r + bitangent_base * cos_r;
+        let alpha = roughness * roughness;
+        let alpha_t = mix(alpha, 1.0, aniso_strength * aniso_strength);
+        let alpha_b = alpha;
+        let ndf_aniso = distribution_ggx_aniso(
+            n_dot_h,
+            dot(aniso_t, half_vec),
+            dot(aniso_b, half_vec),
+            alpha_t,
+            alpha_b,
+        );
+        let vis_aniso = visibility_smith_ggx_correlated_aniso(
+            alpha_t,
+            alpha_b,
+            dot(aniso_t, view_dir),
+            dot(aniso_b, view_dir),
+            dot(aniso_t, light_dir),
+            dot(aniso_b, light_dir),
+            n_dot_v,
+            n_dot_l,
+        );
+        specular = ndf_aniso * vis_aniso * f;
+    } else {
+        let ndf = distribution_ggx(n_dot_h, roughness);
+        let g = geometry_smith(n_dot_v, n_dot_l, roughness);
+        specular = (ndf * g * f) / (4.0 * n_dot_v * n_dot_l + 1e-4);
+    }
+
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
     let diffuse = kd * albedo / PI;
 
     let shadow = compute_shadow(in.world_pos, n, light_dir);
     let sun_radiance = vec3<f32>(u.lighting_params.x);
-    let direct = (diffuse + specular) * sun_radiance * n_dot_l * shadow;
+    var base_weight = 1.0;
+    var sheen_direct = vec3<f32>(0.0);
+    var scatter = vec3<f32>(0.0);
+    let sheen_color = select(vec3<f32>(0.0), u.sheen_params.rgb, mode == 0u);
+    let sheen_max = max(sheen_color.r, max(sheen_color.g, sheen_color.b));
+    if (sheen_max > 0.0) {
+        let sheen_roughness = clamp(u.sheen_params.w, 0.07, 1.0);
+        let sheen_ndf = distribution_charlie(sheen_roughness, n_dot_h);
+        let sheen_vis = visibility_ashikhmin(n_dot_v, n_dot_l);
+        sheen_direct = sheen_color * sheen_ndf * sheen_vis;
+        base_weight = 1.0 - sheen_max * 0.15;
+
+        // Soft wrap and albedo-weighted backlit rim scattering so pale outer fur picks up
+        // a soft halo glow without blowing out dark near-black shoulder mantle fur.
+        let sheen_lum = dot(sheen_color, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let albedo_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let fiber_transmittance = clamp(mix(albedo_lum, 1.0, 0.15), 0.0, 1.0);
+        let wrap = 0.25 + 0.35 * roughness;
+        let n_dot_l_raw = dot(n, light_dir);
+        let wrap_diffuse = max((n_dot_l_raw + wrap) / (1.0 + wrap), 0.0);
+        let extra_wrap = max(wrap_diffuse - n_dot_l, 0.0) * mix(0.35, 1.0, shadow);
+        let backlit = pow(clamp(dot(view_dir, -light_dir), 0.0, 1.0), 2.2)
+            * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 2.2)
+            * (0.35 + 0.65 * shadow);
+        let halo_tint = mix(albedo, sheen_color, 0.45);
+        scatter = (albedo / PI) * extra_wrap * (sheen_lum * 0.75)
+            + halo_tint * backlit * (fiber_transmittance * (0.35 + 0.65 * sheen_max) * (0.45 + 0.55 * roughness) * 1.15);
+    }
+
+    let direct = ((diffuse + specular) * base_weight + sheen_direct) * sun_radiance * n_dot_l * shadow
+        + scatter * sun_radiance;
 
     let ambient = vec3<f32>(u.light_dir_and_ambient.w) * albedo * ao;
     var color = ambient + direct + emissive;
