@@ -38,7 +38,13 @@ fn vertex(in: VertexInput) -> VertexOutput {
 fn fragment(in: VertexOutput) {
     if (u.mask_params.y > 0.5) {
         let a = textureSample(base_color_tex, tex_sampler, in.uv).a * in.alpha;
-        if (a < u.mask_params.x) {
+        let cutoff = u.mask_params.x;
+        // Soften masked shadow casting with interleaved gradient noise so dense
+        // overlapping masked layers (e.g., fur shells) produce soft PCF-filtered
+        // partial shadows instead of harsh binary self-shadow streaks.
+        let noise = fract(52.9829189 * fract(dot(floor(in.clip_pos.xy), vec2<f32>(0.06711056, 0.00583715))));
+        let density = smoothstep(cutoff * 0.85, 1.0, a);
+        if (density < noise) {
             discard;
         }
     }
