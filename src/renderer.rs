@@ -127,6 +127,7 @@ pub struct LineVertex {
 struct ShadowUniforms {
     light_vp: [[f32; 4]; 4],
     model: [[f32; 4]; 4],
+    mask_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -142,6 +143,8 @@ struct MeshUniforms {
     light_dir_and_ambient: [f32; 4],
     camera_pos_and_y_scale: [f32; 4],
     pbr_params: [f32; 4],
+    sheen_params: [f32; 4],
+    anisotropy_params: [f32; 4],
     lighting_params: [f32; 4],
     flags: [u32; 4],
 }
@@ -402,13 +405,21 @@ impl VulkanRenderer {
         commands: &mut Commands,
         model: LoadedModel,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let mut mask_cutoff_for_tex: Vec<Option<f32>> = vec![None; model.textures.len()];
+        let mut mask_mip_modes: Vec<MaskMipMode> = vec![MaskMipMode::None; model.textures.len()];
         for mat in &model.materials {
             if mat.alpha_mode == AlphaMode::Mask
                 && let Some(tex_idx) = mat.base_color_texture
-                && let Some(slot) = mask_cutoff_for_tex.get_mut(tex_idx)
+                && let Some(slot) = mask_mip_modes.get_mut(tex_idx)
             {
-                *slot = Some(mat.alpha_cutoff);
+                *slot = match *slot {
+                    MaskMipMode::None => MaskMipMode::Single(mat.alpha_cutoff),
+                    MaskMipMode::Single(existing)
+                        if (existing - mat.alpha_cutoff).abs() <= 1e-4 =>
+                    {
+                        MaskMipMode::Single(existing)
+                    },
+                    MaskMipMode::Single(_) | MaskMipMode::Conflicting => MaskMipMode::Conflicting,
+                };
             }
         }
         let mut gpu_textures = Vec::with_capacity(model.textures.len());
@@ -423,7 +434,7 @@ impl VulkanRenderer {
                 commands,
                 tex,
                 fmt,
-                mask_cutoff_for_tex[tex_idx],
+                mask_mip_modes[tex_idx],
             )?);
         }
 
@@ -745,6 +756,18 @@ impl VulkanRenderer {
                 mat.normal_scale,
                 mat.occlusion_strength,
             ],
+            sheen_params: [
+                mat.sheen_color[0],
+                mat.sheen_color[1],
+                mat.sheen_color[2],
+                mat.sheen_roughness,
+            ],
+            anisotropy_params: [
+                mat.anisotropy_strength,
+                mat.anisotropy_rotation,
+                0.0,
+                0.0,
+            ],
             lighting_params: [
                 lighting_settings.key_intensity,
                 lighting_settings.exposure,
@@ -864,6 +887,16 @@ impl VulkanRenderer {
 
         let layout = &self.shadow_pipeline.layout().set_layouts()[0];
         for prim in &self.primitives {
+            let mat = &self.model_data.materials[prim.material_index];
+            if mat.alpha_mode == AlphaMode::Blend {
+                continue;
+            }
+            let is_mask = if mat.alpha_mode == AlphaMode::Mask { 1.0 } else { 0.0 };
+            let base_view = mat
+                .base_color_texture
+                .and_then(|idx| self.textures.get(idx))
+                .cloned()
+                .unwrap_or_else(|| self.white_view.clone());
             let ubo = Buffer::from_data(
                 &context.memory_allocator,
                 &BufferCreateInfo {
@@ -878,6 +911,7 @@ impl VulkanRenderer {
                 ShadowUniforms {
                     light_vp: light_vp.to_cols_array_2d(),
                     model: prim.transform.to_cols_array_2d(),
+                    mask_params: [mat.alpha_cutoff, is_mask, 0.0, 0.0],
                 },
             )?;
             let buf_info = DescriptorBufferInfo {
@@ -885,10 +919,22 @@ impl VulkanRenderer {
                 offset: ubo.offset(),
                 range: None,
             };
+            let img_info = DescriptorImageInfo {
+                image_view: Some(&base_view),
+                ..default()
+            };
+            let samp_info = DescriptorImageInfo {
+                sampler: Some(&self.tex_sampler),
+                ..default()
+            };
             let set = DescriptorSet::new(
                 &context.descriptor_set_allocator,
                 layout,
-                &[WriteDescriptorSet::buffer(0, &buf_info)],
+                &[
+                    WriteDescriptorSet::buffer(0, &buf_info),
+                    WriteDescriptorSet::image(1, &img_info),
+                    WriteDescriptorSet::image(2, &samp_info),
+                ],
                 &[],
             )?;
             commands
@@ -1092,6 +1138,16 @@ impl VulkanRenderer {
                 alpha_blend_op: BlendOp::Add,
                 src_alpha_blend_factor: BlendFactor::One,
                 dst_alpha_blend_factor: BlendFactor::OneMinusSrcAlpha,
+            })
+        } else if key.alpha_to_coverage {
+            // Preserve opaque dst alpha behind A2C cutouts so inner layers never leak background on resolve.
+            Some(AttachmentBlend {
+                color_blend_op: BlendOp::Add,
+                src_color_blend_factor: BlendFactor::One,
+                dst_color_blend_factor: BlendFactor::Zero,
+                alpha_blend_op: BlendOp::Max,
+                src_alpha_blend_factor: BlendFactor::One,
+                dst_alpha_blend_factor: BlendFactor::One,
             })
         } else {
             None
@@ -1334,12 +1390,19 @@ fn upload_tony_mc_mapface_lut(
     Ok(ImageView::new_default(&image)?)
 }
 
+#[derive(Clone, Copy)]
+enum MaskMipMode {
+    None,
+    Single(f32),
+    Conflicting,
+}
+
 fn upload_texture_data(
     context: &Context,
     commands: &mut Commands,
     tex: &TextureData,
     format: Format,
-    coverage_cutoff: Option<f32>,
+    mask_mip_mode: MaskMipMode,
 ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
     upload_rgba8_texture_with_mips(
         context,
@@ -1348,7 +1411,7 @@ fn upload_texture_data(
         tex.height,
         &tex.rgba8,
         format,
-        coverage_cutoff,
+        mask_mip_mode,
     )
 }
 
@@ -1360,7 +1423,15 @@ fn upload_rgba8_texture(
     rgba8: &[u8],
     format: Format,
 ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
-    upload_rgba8_texture_with_mips(context, commands, width, height, rgba8, format, None)
+    upload_rgba8_texture_with_mips(
+        context,
+        commands,
+        width,
+        height,
+        rgba8,
+        format,
+        MaskMipMode::None,
+    )
 }
 
 fn compute_alpha_coverage(rgba: &[u8], cutoff_u8: f32) -> f32 {
@@ -1450,11 +1521,16 @@ fn upload_rgba8_texture_with_mips(
     height: u32,
     rgba8: &[u8],
     format: Format,
-    coverage_cutoff: Option<f32>,
+    mask_mip_mode: MaskMipMode,
 ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
     let w0 = width.max(1);
     let h0 = height.max(1);
     let is_srgb = matches!(format, Format::R8G8B8A8_SRGB);
+    let alpha_weight = !matches!(mask_mip_mode, MaskMipMode::None);
+    let coverage_cutoff = match mask_mip_mode {
+        MaskMipMode::Single(cutoff) => Some(cutoff),
+        MaskMipMode::None | MaskMipMode::Conflicting => None,
+    };
     let target_cov = coverage_cutoff.map(|c| compute_alpha_coverage(rgba8, c.clamp(0.0, 1.0) * 255.0));
 
     let mut mips: Vec<(u32, u32, Vec<u8>)> = vec![(w0, h0, rgba8.to_vec())];
@@ -1463,7 +1539,7 @@ fn upload_rgba8_texture_with_mips(
             break;
         }
         let prev = mips.last().unwrap();
-        let (nw, nh, mut next) = downsample_rgba8_mip(&prev.2, prev.0, prev.1, is_srgb, coverage_cutoff.is_some());
+        let (nw, nh, mut next) = downsample_rgba8_mip(&prev.2, prev.0, prev.1, is_srgb, alpha_weight);
         if let (Some(cutoff), Some(cov)) = (coverage_cutoff, target_cov) {
             preserve_alpha_coverage(&mut next, cutoff, cov);
         }

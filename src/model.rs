@@ -74,6 +74,10 @@ pub struct MaterialData {
     pub alpha_mode: AlphaMode,
     pub alpha_cutoff: f32,
     pub double_sided: bool,
+    pub sheen_color: [f32; 3],
+    pub sheen_roughness: f32,
+    pub anisotropy_strength: f32,
+    pub anisotropy_rotation: f32,
 }
 
 impl Default for MaterialData {
@@ -93,6 +97,10 @@ impl Default for MaterialData {
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
+            sheen_color: [0.0, 0.0, 0.0],
+            sheen_roughness: 0.5,
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
         }
     }
 }
@@ -279,9 +287,12 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
         }
     };
 
+    let material_extensions = parse_material_extensions(&patched);
+
     let mut materials: Vec<MaterialData> = gltf
         .materials()
-        .map(|mat| {
+        .enumerate()
+        .map(|(mat_idx, mat)| {
             let pbr = mat.pbr_metallic_roughness();
             let base_color_texture = pbr
                 .base_color_texture()
@@ -298,6 +309,7 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
             let occlusion_texture = mat
                 .occlusion_texture()
                 .and_then(|info| decode_tex(info.texture(), false));
+            let ext = material_extensions.get(&mat_idx).copied().unwrap_or_default();
 
             MaterialData {
                 base_color: pbr.base_color_factor(),
@@ -318,6 +330,10 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
                 },
                 alpha_cutoff: mat.alpha_cutoff().unwrap_or(0.5),
                 double_sided: mat.double_sided(),
+                sheen_color: ext.sheen_color,
+                sheen_roughness: ext.sheen_roughness,
+                anisotropy_strength: ext.anisotropy_strength,
+                anisotropy_rotation: ext.anisotropy_rotation,
             }
         })
         .collect();
@@ -476,15 +492,86 @@ fn compute_node_transforms(
     }
 }
 
+#[derive(Clone, Copy)]
+struct MaterialExtensionData {
+    sheen_color: [f32; 3],
+    sheen_roughness: f32,
+    anisotropy_strength: f32,
+    anisotropy_rotation: f32,
+}
+
+impl Default for MaterialExtensionData {
+    fn default() -> Self {
+        Self {
+            sheen_color: [0.0, 0.0, 0.0],
+            sheen_roughness: 0.5,
+            anisotropy_strength: 0.0,
+            anisotropy_rotation: 0.0,
+        }
+    }
+}
+
+/// Parses `KHR_materials_sheen` and `KHR_materials_anisotropy` factors directly from a GLB JSON chunk.
+fn parse_material_extensions(glb_bytes: &[u8]) -> HashMap<usize, MaterialExtensionData> {
+    let mut result = HashMap::new();
+    if glb_bytes.len() < 20 || &glb_bytes[0..4] != b"glTF" {
+        return result;
+    }
+    let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+    if 20 + json_len > glb_bytes.len() {
+        return result;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&glb_bytes[20..20 + json_len]) else {
+        return result;
+    };
+    let Some(materials) = root.get("materials").and_then(|v| v.as_array()) else {
+        return result;
+    };
+    for (mat_idx, mat) in materials.iter().enumerate() {
+        let Some(exts) = mat.get("extensions").and_then(|v| v.as_object()) else {
+            continue;
+        };
+        let mut data = MaterialExtensionData::default();
+        let mut found = false;
+        if let Some(sheen) = exts.get("KHR_materials_sheen").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(arr) = sheen.get("sheenColorFactor").and_then(|v| v.as_array())
+                && arr.len() >= 3
+                && let (Some(r), Some(g), Some(b)) =
+                    (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+            {
+                data.sheen_color = [r as f32, g as f32, b as f32];
+            }
+            if let Some(sr) = sheen.get("sheenRoughnessFactor").and_then(|v| v.as_f64()) {
+                data.sheen_roughness = sr as f32;
+            }
+        }
+        if let Some(aniso) = exts.get("KHR_materials_anisotropy").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(strength) = aniso.get("anisotropyStrength").and_then(|v| v.as_f64()) {
+                data.anisotropy_strength = (strength as f32).clamp(0.0, 1.0);
+            }
+            if let Some(rotation) = aniso.get("anisotropyRotation").and_then(|v| v.as_f64()) {
+                data.anisotropy_rotation = rotation as f32;
+            }
+        }
+        if found {
+            result.insert(mat_idx, data);
+        }
+    }
+    result
+}
+
 struct GpuInstance {
     matrix: Mat4,
     color: Option<[f32; 3]>,
+    normal: Option<[f32; 3]>,
     joints: Option<[u16; 4]>,
     weights: Option<[f32; 4]>,
 }
 
 /// Parses `EXT_mesh_gpu_instancing` attributes (`TRANSLATION`, `ROTATION`, `SCALE`, `_COLOR_0`,
-/// `_JOINTS_0`, `_WEIGHTS_0`) directly from a GLB JSON chunk.
+/// `_NORMAL_0`, `_JOINTS_0`, `_WEIGHTS_0`) directly from a GLB JSON chunk.
 fn parse_gpu_instancing(
     glb_bytes: &[u8],
     buffers: &[Vec<u8>],
@@ -616,6 +703,10 @@ fn parse_gpu_instancing(
             .get("_COLOR_0")
             .and_then(|v| v.as_u64())
             .and_then(|i| read_vec3_acc(i as usize));
+        let normals = attrs
+            .get("_NORMAL_0")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_vec3_acc(i as usize));
         let joints = attrs
             .get("_JOINTS_0")
             .and_then(|v| v.as_u64())
@@ -657,11 +748,13 @@ fn parse_gpu_instancing(
                 Vec3::from(t),
             );
             let col = colors.as_ref().and_then(|v| v.get(i)).copied();
+            let normal = normals.as_ref().and_then(|v| v.get(i)).copied();
             let j = joints.as_ref().and_then(|v| v.get(i)).copied();
             let w = weights.as_ref().and_then(|v| v.get(i)).copied();
             instances.push(GpuInstance {
                 matrix: mat,
                 color: col,
+                normal,
                 joints: j,
                 weights: w,
             });
@@ -789,6 +882,10 @@ fn collect_primitives(
                     let mut inst_positions = positions.clone();
                     let mut inst_normals = normals.clone();
                     let mut inst_transform = world_tf * inst.matrix;
+                    let override_normal = inst
+                        .normal
+                        .map(Vec3::from)
+                        .filter(|n| n.length_squared() > 0.25);
                     if let (Some(mats), Some(j), Some(w)) = (&skin_mats, inst.joints, inst.weights) {
                         let skin_mat = mats.get(j[0] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[0]
                             + mats.get(j[1] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[1]
@@ -798,13 +895,30 @@ fn collect_primitives(
                         for pos in &mut inst_positions {
                             *pos = xform.transform_point3(Vec3::from(*pos)).to_array();
                         }
-                        for nrm in &mut inst_normals {
-                            *nrm = xform
-                                .transform_vector3(Vec3::from(*nrm))
+                        if let Some(node_normal) = override_normal {
+                            let skin_normal_mat = Mat3::from_mat4(skin_mat).inverse().transpose();
+                            let skinned_normal = (skin_normal_mat * node_normal)
                                 .normalize_or_zero()
                                 .to_array();
+                            inst_normals.fill(skinned_normal);
+                        } else {
+                            for nrm in &mut inst_normals {
+                                *nrm = xform
+                                    .transform_vector3(Vec3::from(*nrm))
+                                    .normalize_or_zero()
+                                    .to_array();
+                            }
                         }
                         inst_transform = world_tf;
+                    } else if let Some(node_normal) = override_normal {
+                        // Pre-multiply by inst.matrix^T so normal_mat((world_tf * inst.matrix)^-T)
+                        // cancels inst.matrix and yields world_tf^-T * node_normal.
+                        let pre_normal = if inst.matrix.determinant().abs() > 1e-12 {
+                            (Mat3::from_mat4(inst.matrix).transpose() * node_normal).to_array()
+                        } else {
+                            node_normal.to_array()
+                        };
+                        inst_normals.fill(pre_normal);
                     }
                     out.push(LoadedPrimitive {
                         positions: inst_positions,
@@ -941,5 +1055,109 @@ mod tests {
         let (center, _) = bounding_sphere([(unit_box(), left), (unit_box(), right)]).unwrap();
         // x spans -5..12, y and z span -2..2.
         assert!(center.abs_diff_eq(Vec3::new(3.5, 0.0, 0.0), 1e-6));
+    }
+
+    fn make_glb(json: &str, bin: &[u8]) -> Vec<u8> {
+        let mut json_bytes = json.as_bytes().to_vec();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+        let mut bin_bytes = bin.to_vec();
+        while bin_bytes.len() % 4 != 0 {
+            bin_bytes.push(0);
+        }
+        let total_len = 12 + 8 + json_bytes.len() + if bin_bytes.is_empty() { 0 } else { 8 + bin_bytes.len() };
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&(total_len as u32).to_le_bytes());
+        out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json_bytes);
+        if !bin_bytes.is_empty() {
+            out.extend_from_slice(&(bin_bytes.len() as u32).to_le_bytes());
+            out.extend_from_slice(b"BIN\0");
+            out.extend_from_slice(&bin_bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn parses_optional_instance_normal_attribute() {
+        let mut bin = Vec::new();
+        // Accessor 0: TRANSLATION (2 vec3)
+        for v in [0.0f32, 0.0, 0.0, 1.0, 2.0, 3.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        // Accessor 1: _NORMAL_0 (2 vec3)
+        for v in [0.0f32, 1.0, 0.0, 0.0, 0.0, -1.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let json = r#"{
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 2, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 2, "type": "VEC3" }
+            ],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": 24 },
+                { "buffer": 0, "byteOffset": 24, "byteLength": 24 }
+            ],
+            "nodes": [
+                {
+                    "extensions": {
+                        "EXT_mesh_gpu_instancing": {
+                            "attributes": { "TRANSLATION": 0, "_NORMAL_0": 1 }
+                        }
+                    }
+                },
+                {
+                    "extensions": {
+                        "EXT_mesh_gpu_instancing": {
+                            "attributes": { "TRANSLATION": 0 }
+                        }
+                    }
+                }
+            ]
+        }"#;
+        let glb = make_glb(json, &bin);
+        let parsed = parse_gpu_instancing(&glb, &[bin]);
+        let with_normals = parsed.get(&0).expect("node 0 instances");
+        assert_eq!(with_normals.len(), 2);
+        assert_eq!(with_normals[0].normal, Some([0.0, 1.0, 0.0]));
+        assert_eq!(with_normals[1].normal, Some([0.0, 0.0, -1.0]));
+
+        let without_normals = parsed.get(&1).expect("node 1 instances");
+        assert_eq!(without_normals.len(), 2);
+        assert_eq!(without_normals[0].normal, None);
+        assert_eq!(without_normals[1].normal, None);
+    }
+
+    #[test]
+    fn parses_sheen_and_anisotropy_material_extensions() {
+        let json = r#"{
+            "materials": [
+                {
+                    "extensions": {
+                        "KHR_materials_sheen": {
+                            "sheenColorFactor": [0.9, 0.8, 0.7],
+                            "sheenRoughnessFactor": 0.4
+                        },
+                        "KHR_materials_anisotropy": {
+                            "anisotropyStrength": 0.65,
+                            "anisotropyRotation": 0.25
+                        }
+                    }
+                },
+                {}
+            ]
+        }"#;
+        let glb = make_glb(json, &[]);
+        let parsed = parse_material_extensions(&glb);
+        let ext = parsed.get(&0).expect("material 0 extensions");
+        assert_eq!(ext.sheen_color, [0.9, 0.8, 0.7]);
+        assert!((ext.sheen_roughness - 0.4).abs() < 1e-6);
+        assert!((ext.anisotropy_strength - 0.65).abs() < 1e-6);
+        assert!((ext.anisotropy_rotation - 0.25).abs() < 1e-6);
+        assert!(!parsed.contains_key(&1));
     }
 }
