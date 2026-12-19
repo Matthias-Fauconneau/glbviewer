@@ -476,12 +476,19 @@ fn compute_node_transforms(
     }
 }
 
-/// Parses `EXT_mesh_gpu_instancing` attributes (`TRANSLATION`, `ROTATION`, `SCALE`, `_COLOR_0`)
-/// directly from a GLB JSON chunk into `(world_matrix, optional_color_multiplier)` pairs per node index.
+struct GpuInstance {
+    matrix: Mat4,
+    color: Option<[f32; 3]>,
+    joints: Option<[u16; 4]>,
+    weights: Option<[f32; 4]>,
+}
+
+/// Parses `EXT_mesh_gpu_instancing` attributes (`TRANSLATION`, `ROTATION`, `SCALE`, `_COLOR_0`,
+/// `_JOINTS_0`, `_WEIGHTS_0`) directly from a GLB JSON chunk.
 fn parse_gpu_instancing(
     glb_bytes: &[u8],
     buffers: &[Vec<u8>],
-) -> HashMap<usize, Vec<(Mat4, Option<[f32; 3]>)>> {
+) -> HashMap<usize, Vec<GpuInstance>> {
     let mut result = HashMap::new();
     if glb_bytes.len() < 20 || &glb_bytes[0..4] != b"glTF" {
         return result;
@@ -556,6 +563,34 @@ fn parse_gpu_instancing(
         Some(out)
     };
 
+    let read_u16_vec4_acc = |acc_idx: usize| -> Option<Vec<[u16; 4]>> {
+        let acc = accessors.get(acc_idx)?;
+        if acc.get("componentType")?.as_u64()? != 5123 || acc.get("type")?.as_str()? != "VEC4" {
+            return None;
+        }
+        let count = acc.get("count")?.as_u64()? as usize;
+        let acc_offset = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let bv = buffer_views.get(acc.get("bufferView")?.as_u64()? as usize)?;
+        let buf_idx = bv.get("buffer")?.as_u64()? as usize;
+        let bv_offset = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(8) as usize;
+        let buf = buffers.get(buf_idx)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = bv_offset + acc_offset + i * stride;
+            if base + 8 > buf.len() {
+                return None;
+            }
+            out.push([
+                u16::from_le_bytes(buf[base..base + 2].try_into().unwrap()),
+                u16::from_le_bytes(buf[base + 2..base + 4].try_into().unwrap()),
+                u16::from_le_bytes(buf[base + 4..base + 6].try_into().unwrap()),
+                u16::from_le_bytes(buf[base + 6..base + 8].try_into().unwrap()),
+            ]);
+        }
+        Some(out)
+    };
+
     for (node_idx, node) in nodes.iter().enumerate() {
         let Some(attrs) = node
             .get("extensions")
@@ -581,6 +616,14 @@ fn parse_gpu_instancing(
             .get("_COLOR_0")
             .and_then(|v| v.as_u64())
             .and_then(|i| read_vec3_acc(i as usize));
+        let joints = attrs
+            .get("_JOINTS_0")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_u16_vec4_acc(i as usize));
+        let weights = attrs
+            .get("_WEIGHTS_0")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_vec4_acc(i as usize));
 
         let count = translations
             .as_ref()
@@ -614,7 +657,14 @@ fn parse_gpu_instancing(
                 Vec3::from(t),
             );
             let col = colors.as_ref().and_then(|v| v.get(i)).copied();
-            instances.push((mat, col));
+            let j = joints.as_ref().and_then(|v| v.get(i)).copied();
+            let w = weights.as_ref().and_then(|v| v.get(i)).copied();
+            instances.push(GpuInstance {
+                matrix: mat,
+                color: col,
+                joints: j,
+                weights: w,
+            });
         }
         result.insert(node_idx, instances);
     }
@@ -626,7 +676,7 @@ fn collect_primitives(
     node_world: &HashMap<usize, Mat4>,
     buffers: &[Vec<u8>],
     default_mat_idx: usize,
-    gpu_instances: &HashMap<usize, Vec<(Mat4, Option<[f32; 3]>)>>,
+    gpu_instances: &HashMap<usize, Vec<GpuInstance>>,
     out: &mut Vec<LoadedPrimitive>,
 ) {
     let world_tf = node_world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY);
@@ -727,8 +777,8 @@ fn collect_primitives(
             let material_index = prim.material().index().unwrap_or(default_mat_idx);
 
             if let Some(instances) = gpu_instances.get(&node.index()) {
-                for (inst_mat, inst_color) in instances {
-                    let inst_colors = if let Some([cr, cg, cb]) = inst_color {
+                for inst in instances {
+                    let inst_colors = if let Some([cr, cg, cb]) = inst.color {
                         colors
                             .iter()
                             .map(|c| [c[0] * cr, c[1] * cg, c[2] * cb, c[3]])
@@ -736,14 +786,34 @@ fn collect_primitives(
                     } else {
                         colors.clone()
                     };
+                    let mut inst_positions = positions.clone();
+                    let mut inst_normals = normals.clone();
+                    let mut inst_transform = world_tf * inst.matrix;
+                    if let (Some(mats), Some(j), Some(w)) = (&skin_mats, inst.joints, inst.weights) {
+                        let skin_mat = mats.get(j[0] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[0]
+                            + mats.get(j[1] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[1]
+                            + mats.get(j[2] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[2]
+                            + mats.get(j[3] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[3];
+                        let xform = skin_mat * inst.matrix;
+                        for pos in &mut inst_positions {
+                            *pos = xform.transform_point3(Vec3::from(*pos)).to_array();
+                        }
+                        for nrm in &mut inst_normals {
+                            *nrm = xform
+                                .transform_vector3(Vec3::from(*nrm))
+                                .normalize_or_zero()
+                                .to_array();
+                        }
+                        inst_transform = world_tf;
+                    }
                     out.push(LoadedPrimitive {
-                        positions: positions.clone(),
-                        normals: normals.clone(),
+                        positions: inst_positions,
+                        normals: inst_normals,
                         uvs: uvs.clone(),
                         colors: inst_colors,
                         tangents: tangents.clone(),
                         indices: indices.clone(),
-                        transform: world_tf * *inst_mat,
+                        transform: inst_transform,
                         local_aabb,
                         material_index,
                         submesh_index,
