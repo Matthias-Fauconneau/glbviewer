@@ -4,9 +4,79 @@ use glam::{Mat4, Vec3};
 
 use crate::{
     camera::Transform,
-    cli::LightAngle,
+    cli::{LightAngle, LightPreset},
     model::ModelBounds,
 };
+
+/// Resolved lighting parameters applied to the lit shading pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightingSettings {
+    /// Directional key-light radiance multiplier (default: `10.0`).
+    pub key_intensity: f32,
+    /// Constant ambient fill intensity (default: `0.20`).
+    pub ambient_intensity: f32,
+    /// Pre-tonemap exposure multiplier (default: `1.0`).
+    pub exposure: f32,
+    /// Optional default light angle used when `--light` is not explicitly specified.
+    pub default_light_angle: Option<LightAngle>,
+}
+
+impl Default for LightingSettings {
+    fn default() -> Self {
+        Self::from_preset(LightPreset::Studio)
+    }
+}
+
+impl LightingSettings {
+    /// Returns the base lighting configuration for `preset`.
+    pub fn from_preset(preset: LightPreset) -> Self {
+        match preset {
+            LightPreset::Studio => Self {
+                key_intensity: 10.0,
+                ambient_intensity: 0.20,
+                exposure: 1.0,
+                default_light_angle: None,
+            },
+            LightPreset::Outdoor => Self {
+                key_intensity: 14.0,
+                ambient_intensity: 0.30,
+                exposure: 1.0,
+                default_light_angle: Some(LightAngle {
+                    yaw_deg: 35.0,
+                    pitch_deg: 55.0,
+                }),
+            },
+            LightPreset::Neutral => Self {
+                key_intensity: 8.0,
+                ambient_intensity: 0.45,
+                exposure: 1.0,
+                default_light_angle: Some(LightAngle {
+                    yaw_deg: 20.0,
+                    pitch_deg: 35.0,
+                }),
+            },
+        }
+    }
+
+    /// Applies optional explicit CLI overrides on top of this preset.
+    pub fn with_overrides(
+        mut self,
+        key_intensity: Option<f32>,
+        ambient_intensity: Option<f32>,
+        exposure: Option<f32>,
+    ) -> Self {
+        if let Some(value) = key_intensity {
+            self.key_intensity = value;
+        }
+        if let Some(value) = ambient_intensity {
+            self.ambient_intensity = value;
+        }
+        if let Some(value) = exposure {
+            self.exposure = value;
+        }
+        self
+    }
+}
 
 /// Returns the world-space sun [`Transform`] for `light`, or the default angled
 /// overhead sun when `None`.
@@ -57,5 +127,28 @@ mod tests {
             .looking_at(Vec3::ZERO, Vec3::Y)
             .forward();
         assert!(transform.forward().abs_diff_eq(expected, 1e-5));
+    }
+
+    #[test]
+    fn lighting_presets_and_overrides_behave_as_expected() {
+        let studio = LightingSettings::from_preset(LightPreset::Studio);
+        assert_eq!(studio.key_intensity, 10.0);
+        assert_eq!(studio.ambient_intensity, 0.20);
+        assert_eq!(studio.exposure, 1.0);
+        assert_eq!(studio.default_light_angle, None);
+
+        let outdoor = LightingSettings::from_preset(LightPreset::Outdoor);
+        assert!(outdoor.key_intensity > studio.key_intensity);
+        assert!(outdoor.default_light_angle.is_some());
+
+        let neutral = LightingSettings::from_preset(LightPreset::Neutral);
+        assert!(neutral.ambient_intensity > outdoor.ambient_intensity);
+        assert!(neutral.default_light_angle.is_some());
+
+        let overridden = outdoor.with_overrides(Some(6.0), Some(0.15), Some(1.5));
+        assert_eq!(overridden.key_intensity, 6.0);
+        assert_eq!(overridden.ambient_intensity, 0.15);
+        assert_eq!(overridden.exposure, 1.5);
+        assert_eq!(overridden.default_light_angle, outdoor.default_light_angle);
     }
 }

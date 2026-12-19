@@ -142,6 +142,7 @@ struct MeshUniforms {
     light_dir_and_ambient: [f32; 4],
     camera_pos_and_y_scale: [f32; 4],
     pbr_params: [f32; 4],
+    lighting_params: [f32; 4],
     flags: [u32; 4],
 }
 
@@ -485,6 +486,7 @@ impl VulkanRenderer {
         view: Mat4,
         camera_pos: Vec3,
         light: Option<LightAngle>,
+        lighting_settings: lighting::LightingSettings,
         world_y_scale: f32,
         selected_parts: &[usize],
         wireframe: bool,
@@ -494,8 +496,9 @@ impl VulkanRenderer {
             center: Vec3::ZERO,
             radius: 1.0,
         });
-        let light_vp = lighting::sun_view_proj(light, &bounds);
-        let light_dir = -lighting::sun_direction(light);
+        let effective_light = light.or(lighting_settings.default_light_angle);
+        let light_vp = lighting::sun_view_proj(effective_light, &bounds);
+        let light_dir = -lighting::sun_direction(effective_light);
 
         // 1. Directional shadow map pass.
         if matches!(mode, RenderMode::Lit | RenderMode::Shadow | RenderMode::UvGrid | RenderMode::Clay) {
@@ -611,6 +614,7 @@ impl VulkanRenderer {
                     view,
                     light_vp,
                     light_dir,
+                    lighting_settings,
                     camera_pos,
                     world_y_scale,
                     selected_parts.contains(&self.primitives[prim_idx].submesh_index),
@@ -678,6 +682,7 @@ impl VulkanRenderer {
         view: Mat4,
         light_vp: Mat4,
         light_dir: Vec3,
+        lighting_settings: lighting::LightingSettings,
         camera_pos: Vec3,
         world_y_scale: f32,
         selected: bool,
@@ -727,13 +732,24 @@ impl VulkanRenderer {
                 mat.emissive[2],
                 mat.alpha_cutoff,
             ],
-            light_dir_and_ambient: [light_dir.x, light_dir.y, light_dir.z, 0.20],
+            light_dir_and_ambient: [
+                light_dir.x,
+                light_dir.y,
+                light_dir.z,
+                lighting_settings.ambient_intensity,
+            ],
             camera_pos_and_y_scale: [camera_pos.x, camera_pos.y, camera_pos.z, world_y_scale],
             pbr_params: [
                 mat.metallic,
                 mat.roughness,
                 mat.normal_scale,
                 mat.occlusion_strength,
+            ],
+            lighting_params: [
+                lighting_settings.key_intensity,
+                lighting_settings.exposure,
+                0.0,
+                0.0,
             ],
             flags: [mode_id, alpha_mode_id, tex_flags, u32::from(selected)],
         };
@@ -905,6 +921,7 @@ impl VulkanRenderer {
         view: Mat4,
         camera_pos: Vec3,
         light: Option<LightAngle>,
+        lighting_settings: lighting::LightingSettings,
         world_y_scale: f32,
         selected_parts: &[usize],
         wireframe: bool,
@@ -967,6 +984,7 @@ impl VulkanRenderer {
             view,
             camera_pos,
             light,
+            lighting_settings,
             world_y_scale,
             selected_parts,
             wireframe,

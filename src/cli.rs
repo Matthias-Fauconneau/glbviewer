@@ -3,6 +3,16 @@
 use glam::{EulerRot, Quat, Vec3};
 use clap::{CommandFactory, Parser, ValueEnum, error::ErrorKind};
 use std::{collections::HashSet, ffi::OsString, fmt, io, path::{Path, PathBuf}};
+use crate::lighting::LightingSettings;
+
+/// Lighting rig presets controlling default key intensity, ambient fill, and sun angle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum LightPreset {
+    #[default]
+    Studio,
+    Outdoor,
+    Neutral,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Msaa {
@@ -214,6 +224,7 @@ pub struct CliOptions {
     pub resolution: Option<u32>,
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
+    pub lighting: LightingSettings,
     pub view_control: ViewControl,
     pub mode: RenderMode,
     pub wireframe: bool,
@@ -330,6 +341,22 @@ struct CliArgs {
     /// Directional sun angle (repeatable with --output) as <YAW,PITCH> in degrees in scene space [default: angled overhead from (2, 4, 3)].
     #[arg(long = "light", value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
     light: Vec<LightAngle>,
+
+    /// Lighting rig preset controlling default key intensity, ambient fill, and light angle.
+    #[arg(long = "light-preset", value_enum, ignore_case = true, default_value_t = LightPreset::Studio)]
+    light_preset: LightPreset,
+
+    /// Pre-tonemap exposure multiplier (positive finite number; overrides --light-preset).
+    #[arg(long = "exposure", value_name = "VALUE", value_parser = parse_positive_float)]
+    exposure: Option<f32>,
+
+    /// Directional key-light radiance intensity (non-negative finite number; overrides --light-preset).
+    #[arg(long = "key-intensity", value_name = "VALUE", value_parser = parse_non_negative_float)]
+    key_intensity: Option<f32>,
+
+    /// Constant ambient fill intensity (non-negative finite number; overrides --light-preset).
+    #[arg(long = "ambient-intensity", value_name = "VALUE", value_parser = parse_non_negative_float)]
+    ambient_intensity: Option<f32>,
 
     /// How mouse-dragging rotates the model.
     #[arg(long, value_enum, ignore_case = true, default_value_t = ViewControl::Turntable)]
@@ -470,6 +497,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         None => Vec::new(),
     };
 
+    let lighting = LightingSettings::from_preset(parsed.light_preset).with_overrides(
+        parsed.key_intensity,
+        parsed.ambient_intensity,
+        parsed.exposure,
+    );
+
     let model = resolve_model(parsed.model)?;
     Ok(CliOptions {
         model,
@@ -479,6 +512,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         resolution: parsed.resolution,
         view: views[0].angle,
         light: lights[0].angle,
+        lighting,
         view_control: parsed.view_control,
         mode: modes[0],
         wireframe: parsed.wireframe,
@@ -711,6 +745,26 @@ fn parse_light(value: &str) -> Result<LightAngle, String> {
     parse_yaw_pitch(value)
         .map(|(yaw_deg, pitch_deg)| LightAngle { yaw_deg, pitch_deg })
         .ok_or_else(|| format!("invalid light angle '{value}', expected <YAW,PITCH>"))
+}
+
+fn parse_positive_float(value: &str) -> Result<f32, String> {
+    let parsed: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid positive number '{value}'"))?;
+    if !parsed.is_finite() || parsed <= 0.0 {
+        return Err(format!("expected a positive finite number, got '{value}'"));
+    }
+    Ok(parsed)
+}
+
+fn parse_non_negative_float(value: &str) -> Result<f32, String> {
+    let parsed: f32 = value
+        .parse()
+        .map_err(|_| format!("invalid non-negative number '{value}'"))?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(format!("expected a non-negative finite number, got '{value}'"));
+    }
+    Ok(parsed)
 }
 
 fn parse_yaw_pitch_roll(value: &str) -> Option<(f32, f32, f32)> {
@@ -966,6 +1020,7 @@ mod tests {
         assert_eq!(options.resolution, None);
         assert_eq!(options.view, ViewAngle::default());
         assert_eq!(options.light, None);
+        assert_eq!(options.lighting, LightingSettings::from_preset(LightPreset::Studio));
         assert_eq!(options.view_control, ViewControl::Turntable);
         assert_eq!(options.mode, RenderMode::Lit);
         assert!(!options.ortho);

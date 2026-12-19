@@ -110,6 +110,7 @@ impl Widget for ViewerWidget {
             view_mat,
             self.state.transform.translation,
             self.state.options.light,
+            self.state.options.lighting,
             world_y_scale,
             &self.state.selected_parts,
             self.state.wireframe,

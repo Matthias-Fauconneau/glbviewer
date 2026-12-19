@@ -260,6 +260,7 @@ mod tests {
             resolution: None,
             view: ViewAngle::default(),
             light: None,
+            lighting: glbviewer::lighting::LightingSettings::default(),
             view_control: ViewControl::default(),
             mode: RenderMode::default(),
             wireframe: false,

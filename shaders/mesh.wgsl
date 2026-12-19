@@ -9,6 +9,7 @@ struct Uniforms {
     light_dir_and_ambient: vec4<f32>,
     camera_pos_and_y_scale: vec4<f32>,
     pbr_params: vec4<f32>,
+    lighting_params: vec4<f32>,
     flags: vec4<u32>,
 };
 
@@ -231,7 +232,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let diffuse = kd * albedo / PI;
 
     let shadow = compute_shadow(in.world_pos, n, light_dir);
-    let sun_radiance = vec3<f32>(10.0);
+    let sun_radiance = vec3<f32>(u.lighting_params.x);
     let direct = (diffuse + specular) * sun_radiance * n_dot_l * shadow;
 
     let ambient = vec3<f32>(u.light_dir_and_ambient.w) * albedo * ao;
@@ -239,6 +240,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     if (u.flags.w != 0u) {
         color = mix(color, vec3<f32>(1.0, 0.75, 0.2), 0.22);
     }
-    color = tonemap(color);
+    color = tonemap(color * u.lighting_params.y);
     return vec4<f32>(color, out_alpha);
 }
