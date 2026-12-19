@@ -124,34 +124,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         n = -n;
     }
 
-    if (mode == 2u) {
-        return vec4<f32>(n.xzy * 0.5 + 0.5, 1.0);
-    }
-
-    if (mode == 8u) {
-        let vn = normalize((u.view * vec4<f32>(n, 0.0)).xyz);
-        return vec4<f32>(vec3<f32>(vn.x, -vn.y, vn.z) * 0.5 + 0.5, 1.0);
-    }
-
-    if (mode == 3u) {
-        let y = clamp(in.world_pos.y * u.camera_pos_and_y_scale.w, 0.0, 1.0);
-        return vec4<f32>(y, y, y, 1.0);
-    }
-
-    if (mode == 7u) {
-        let d = clamp(1.0 - in.clip_pos.z, 0.0, 1.0);
-        return vec4<f32>(d, d, d, 1.0);
-    }
-
-    let light_dir = normalize(u.light_dir_and_ambient.xyz);
-
-    if (mode == 5u) {
-        let shadow = compute_shadow(in.world_pos, n, light_dir);
-        return vec4<f32>(shadow, shadow, shadow, 1.0);
-    }
-
     var base = u.base_color * in.color;
-    if ((tex_flags & 1u) != 0u) {
+    if ((tex_flags & 1u) != 0u && (alpha_mode != 0u || mode == 0u || mode == 1u)) {
         base = base * textureSample(base_color_tex, tex_sampler, in.uv);
     }
 
@@ -165,6 +139,32 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     } else if (alpha_mode == 1u && use_a2c) {
         // Sharpen alpha around cutoff using screen-space derivatives so A2C keeps crisp silhouette coverage.
         out_alpha = clamp((base.a - u.emissive_and_cutoff.w) / max(fwidth(base.a), 1e-4) + 0.5, 0.0, 1.0);
+    }
+
+    if (mode == 2u) {
+        return vec4<f32>(n.xzy * 0.5 + 0.5, out_alpha);
+    }
+
+    if (mode == 8u) {
+        let vn = normalize((u.view * vec4<f32>(n, 0.0)).xyz);
+        return vec4<f32>(vec3<f32>(vn.x, -vn.y, vn.z) * 0.5 + 0.5, out_alpha);
+    }
+
+    if (mode == 3u) {
+        let y = clamp(in.world_pos.y * u.camera_pos_and_y_scale.w, 0.0, 1.0);
+        return vec4<f32>(y, y, y, out_alpha);
+    }
+
+    if (mode == 7u) {
+        let d = clamp(1.0 - in.clip_pos.z, 0.0, 1.0);
+        return vec4<f32>(d, d, d, out_alpha);
+    }
+
+    let light_dir = normalize(u.light_dir_and_ambient.xyz);
+
+    if (mode == 5u) {
+        let shadow = compute_shadow(in.world_pos, n, light_dir);
+        return vec4<f32>(shadow, shadow, shadow, out_alpha);
     }
 
     if (mode == 1u) {
