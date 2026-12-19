@@ -325,6 +325,9 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
     let default_mat_idx = materials.len();
     materials.push(MaterialData::default());
 
+    // Parse optional `EXT_mesh_gpu_instancing` node extensions directly from the GLB JSON chunk.
+    let gpu_instances = parse_gpu_instancing(&patched, &buffers);
+
     // Extract primitives in scene traversal order.
     let mut primitives = Vec::new();
     for root in scene.nodes() {
@@ -333,6 +336,7 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
             &node_world,
             &buffers,
             default_mat_idx,
+            &gpu_instances,
             &mut primitives,
         );
     }
@@ -472,11 +476,157 @@ fn compute_node_transforms(
     }
 }
 
+/// Parses `EXT_mesh_gpu_instancing` attributes (`TRANSLATION`, `ROTATION`, `SCALE`, `_COLOR_0`)
+/// directly from a GLB JSON chunk into `(world_matrix, optional_color_multiplier)` pairs per node index.
+fn parse_gpu_instancing(
+    glb_bytes: &[u8],
+    buffers: &[Vec<u8>],
+) -> HashMap<usize, Vec<(Mat4, Option<[f32; 3]>)>> {
+    let mut result = HashMap::new();
+    if glb_bytes.len() < 20 || &glb_bytes[0..4] != b"glTF" {
+        return result;
+    }
+    let json_len = u32::from_le_bytes(glb_bytes[12..16].try_into().unwrap()) as usize;
+    if 20 + json_len > glb_bytes.len() {
+        return result;
+    }
+    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&glb_bytes[20..20 + json_len]) else {
+        return result;
+    };
+    let Some(nodes) = root.get("nodes").and_then(|v| v.as_array()) else {
+        return result;
+    };
+    let accessors = root.get("accessors").and_then(|v| v.as_array());
+    let buffer_views = root.get("bufferViews").and_then(|v| v.as_array());
+    let (Some(accessors), Some(buffer_views)) = (accessors, buffer_views) else {
+        return result;
+    };
+
+    let read_vec3_acc = |acc_idx: usize| -> Option<Vec<[f32; 3]>> {
+        let acc = accessors.get(acc_idx)?;
+        if acc.get("componentType")?.as_u64()? != 5126 || acc.get("type")?.as_str()? != "VEC3" {
+            return None;
+        }
+        let count = acc.get("count")?.as_u64()? as usize;
+        let acc_offset = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let bv = buffer_views.get(acc.get("bufferView")?.as_u64()? as usize)?;
+        let buf_idx = bv.get("buffer")?.as_u64()? as usize;
+        let bv_offset = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+        let buf = buffers.get(buf_idx)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = bv_offset + acc_offset + i * stride;
+            if base + 12 > buf.len() {
+                return None;
+            }
+            out.push([
+                f32::from_le_bytes(buf[base..base + 4].try_into().unwrap()),
+                f32::from_le_bytes(buf[base + 4..base + 8].try_into().unwrap()),
+                f32::from_le_bytes(buf[base + 8..base + 12].try_into().unwrap()),
+            ]);
+        }
+        Some(out)
+    };
+    let read_vec4_acc = |acc_idx: usize| -> Option<Vec<[f32; 4]>> {
+        let acc = accessors.get(acc_idx)?;
+        if acc.get("componentType")?.as_u64()? != 5126 || acc.get("type")?.as_str()? != "VEC4" {
+            return None;
+        }
+        let count = acc.get("count")?.as_u64()? as usize;
+        let acc_offset = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let bv = buffer_views.get(acc.get("bufferView")?.as_u64()? as usize)?;
+        let buf_idx = bv.get("buffer")?.as_u64()? as usize;
+        let bv_offset = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let stride = bv.get("byteStride").and_then(|v| v.as_u64()).unwrap_or(16) as usize;
+        let buf = buffers.get(buf_idx)?;
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let base = bv_offset + acc_offset + i * stride;
+            if base + 16 > buf.len() {
+                return None;
+            }
+            out.push([
+                f32::from_le_bytes(buf[base..base + 4].try_into().unwrap()),
+                f32::from_le_bytes(buf[base + 4..base + 8].try_into().unwrap()),
+                f32::from_le_bytes(buf[base + 8..base + 12].try_into().unwrap()),
+                f32::from_le_bytes(buf[base + 12..base + 16].try_into().unwrap()),
+            ]);
+        }
+        Some(out)
+    };
+
+    for (node_idx, node) in nodes.iter().enumerate() {
+        let Some(attrs) = node
+            .get("extensions")
+            .and_then(|e| e.get("EXT_mesh_gpu_instancing"))
+            .and_then(|g| g.get("attributes"))
+            .and_then(|a| a.as_object())
+        else {
+            continue;
+        };
+        let translations = attrs
+            .get("TRANSLATION")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_vec3_acc(i as usize));
+        let rotations = attrs
+            .get("ROTATION")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_vec4_acc(i as usize));
+        let scales = attrs
+            .get("SCALE")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_vec3_acc(i as usize));
+        let colors = attrs
+            .get("_COLOR_0")
+            .and_then(|v| v.as_u64())
+            .and_then(|i| read_vec3_acc(i as usize));
+
+        let count = translations
+            .as_ref()
+            .map(Vec::len)
+            .or_else(|| rotations.as_ref().map(Vec::len))
+            .or_else(|| scales.as_ref().map(Vec::len))
+            .unwrap_or(0);
+        if count == 0 {
+            continue;
+        }
+        let mut instances = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = translations
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0]);
+            let r = rotations
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or([0.0, 0.0, 0.0, 1.0]);
+            let s = scales
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or([1.0, 1.0, 1.0]);
+            let mat = Mat4::from_scale_rotation_translation(
+                Vec3::from(s),
+                glam::Quat::from_xyzw(r[0], r[1], r[2], r[3]).normalize(),
+                Vec3::from(t),
+            );
+            let col = colors.as_ref().and_then(|v| v.get(i)).copied();
+            instances.push((mat, col));
+        }
+        result.insert(node_idx, instances);
+    }
+    result
+}
+
 fn collect_primitives(
     node: &gltf::Node<'_>,
     node_world: &HashMap<usize, Mat4>,
     buffers: &[Vec<u8>],
     default_mat_idx: usize,
+    gpu_instances: &HashMap<usize, Vec<(Mat4, Option<[f32; 3]>)>>,
     out: &mut Vec<LoadedPrimitive>,
 ) {
     let world_tf = node_world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY);
@@ -576,23 +726,48 @@ fn collect_primitives(
             let submesh_index = out.len();
             let material_index = prim.material().index().unwrap_or(default_mat_idx);
 
-            out.push(LoadedPrimitive {
-                positions,
-                normals,
-                uvs,
-                colors,
-                tangents,
-                indices,
-                transform: world_tf,
-                local_aabb,
-                material_index,
-                submesh_index,
-            });
+            if let Some(instances) = gpu_instances.get(&node.index()) {
+                for (inst_mat, inst_color) in instances {
+                    let inst_colors = if let Some([cr, cg, cb]) = inst_color {
+                        colors
+                            .iter()
+                            .map(|c| [c[0] * cr, c[1] * cg, c[2] * cb, c[3]])
+                            .collect()
+                    } else {
+                        colors.clone()
+                    };
+                    out.push(LoadedPrimitive {
+                        positions: positions.clone(),
+                        normals: normals.clone(),
+                        uvs: uvs.clone(),
+                        colors: inst_colors,
+                        tangents: tangents.clone(),
+                        indices: indices.clone(),
+                        transform: world_tf * *inst_mat,
+                        local_aabb,
+                        material_index,
+                        submesh_index,
+                    });
+                }
+            } else {
+                out.push(LoadedPrimitive {
+                    positions,
+                    normals,
+                    uvs,
+                    colors,
+                    tangents,
+                    indices,
+                    transform: world_tf,
+                    local_aabb,
+                    material_index,
+                    submesh_index,
+                });
+            }
         }
     }
 
     for child in node.children() {
-        collect_primitives(&child, node_world, buffers, default_mat_idx, out);
+        collect_primitives(&child, node_world, buffers, default_mat_idx, gpu_instances, out);
     }
 }
 
