@@ -1424,4 +1424,60 @@ mod tests {
         assert!((ext.anisotropy_rotation - 0.25).abs() < 1e-6);
         assert!(!parsed.contains_key(&1));
     }
+
+    #[test]
+    fn frog_pond_runtime_matches_merged_geometry() {
+        let scene_path = Path::new("../examples/frog_pond.ulam");
+        let merged_path = Path::new("../examples/frog_pond.glb");
+        if !scene_path.exists() || !merged_path.exists() {
+            return;
+        }
+        let opts = LoadOptions::default();
+        let runtime = load_ulam_scene(scene_path, &opts).expect("load runtime ulam scene");
+        let merged = load_model(merged_path, &opts).expect("load merged glb");
+
+        let rb = runtime.bounds.expect("runtime bounds");
+        let mb = merged.bounds.expect("merged bounds");
+        // Compare all 4 frog_skin primitives in exact world space (applying `prim.transform`)
+        let runtime_frog_prims: Vec<&LoadedPrimitive> = runtime
+            .primitives
+            .iter()
+            .filter(|p| p.positions.len() > 9500 && p.positions.len() < 10300)
+            .collect();
+        let merged_frog_prims: Vec<&LoadedPrimitive> = merged
+            .primitives
+            .iter()
+            .filter(|p| p.positions.len() > 9500 && p.positions.len() < 10300)
+            .collect();
+        assert_eq!(runtime_frog_prims.len(), merged_frog_prims.len(), "frog_skin count mismatch");
+        eprintln!(
+            "runtime_bounds=({:?}, {:.4}) merged_bounds=({:?}, {:.4})  frog_skins={}",
+            rb.center, rb.radius, mb.center, mb.radius, runtime_frog_prims.len()
+        );
+        let mut worst = 0.0f32;
+        for (i, (rp, mp)) in runtime_frog_prims.iter().zip(merged_frog_prims.iter()).enumerate() {
+            let mut max_v_err = 0.0f32;
+            let mut max_v_sample = (Vec3::ZERO, Vec3::ZERO);
+            for (rv, mv) in rp.positions.iter().zip(mp.positions.iter()) {
+                let rw = rp.transform.transform_point3(Vec3::from_array(*rv));
+                let mw = mp.transform.transform_point3(Vec3::from_array(*mv));
+                let d = rw.distance(mw);
+                if d > max_v_err {
+                    max_v_err = d;
+                    max_v_sample = (rw, mw);
+                }
+            }
+            eprintln!(
+                "  frog {i}: max_v_err={max_v_err:.4} runtime={:?} merged={:?}",
+                max_v_sample.0, max_v_sample.1
+            );
+            if max_v_err > worst {
+                worst = max_v_err;
+            }
+        }
+        assert!(
+            worst < 1e-3,
+            "runtime vs merged posed frog vertex mismatch: worst_vert={worst:.6}"
+        );
+    }
 }
