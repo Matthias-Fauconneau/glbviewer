@@ -78,6 +78,7 @@ pub struct MaterialData {
     pub sheen_roughness: f32,
     pub anisotropy_strength: f32,
     pub anisotropy_rotation: f32,
+    pub transferred_normals: bool,
 }
 
 impl Default for MaterialData {
@@ -101,6 +102,7 @@ impl Default for MaterialData {
             sheen_roughness: 0.5,
             anisotropy_strength: 0.0,
             anisotropy_rotation: 0.0,
+            transferred_normals: false,
         }
     }
 }
@@ -312,6 +314,12 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
                 .occlusion_texture()
                 .and_then(|info| decode_tex(info.texture(), false));
             let ext = material_extensions.get(&mat_idx).copied().unwrap_or_default();
+            let transferred_normals = mat
+                .extras()
+                .as_ref()
+                .and_then(|extras| serde_json::from_str::<serde_json::Value>(extras.get()).ok())
+                .and_then(|value| value.get("transferred_normals")?.as_bool())
+                .unwrap_or(false);
 
             MaterialData {
                 base_color: pbr.base_color_factor(),
@@ -336,6 +344,7 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
                 sheen_roughness: ext.sheen_roughness,
                 anisotropy_strength: ext.anisotropy_strength,
                 anisotropy_rotation: ext.anisotropy_rotation,
+                transferred_normals,
             }
         })
         .collect();

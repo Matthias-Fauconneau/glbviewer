@@ -206,7 +206,15 @@ pub fn effective_msaa(mode: RenderMode, override_msaa: Option<Msaa>) -> Msaa {
 }
 
 pub fn uses_single_sample_default(mode: RenderMode) -> bool {
-    matches!(mode, RenderMode::Normals | RenderMode::ViewNormals | RenderMode::WorldY | RenderMode::Depth | RenderMode::Albedo)
+    matches!(
+        mode,
+        RenderMode::Normals
+            | RenderMode::ViewNormals
+            | RenderMode::WorldY
+            | RenderMode::Depth
+            | RenderMode::Albedo
+            | RenderMode::Winding
+    )
 }
 
 /// How much the view is magnified: at 1 the model just fits the window, at 2

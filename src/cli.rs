@@ -128,6 +128,8 @@ pub enum RenderMode {
     Depth,
     /// Camera/view-space surface normals (R=+X right, G=+Y down, B=+Z toward camera).
     ViewNormals,
+    /// Triangle winding check: front-facing triangles in shaded green, back-facing in magenta.
+    Winding,
 }
 
 impl RenderMode {
@@ -148,6 +150,7 @@ impl RenderMode {
             Self::Clay => "clay",
             Self::Depth => "depth",
             Self::ViewNormals => "view-normals",
+            Self::Winding => "winding",
         }
     }
 

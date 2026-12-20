@@ -575,6 +575,7 @@ impl VulkanRenderer {
             RenderMode::Clay => 6u32,
             RenderMode::Depth => 7u32,
             RenderMode::ViewNormals => 8u32,
+            RenderMode::Winding => 9u32,
         };
 
         let use_wireframe = wireframe && self.fill_mode_non_solid;
@@ -722,6 +723,9 @@ impl VulkanRenderer {
         }
         if alpha_to_coverage {
             tex_flags |= 32;
+        }
+        if mat.transferred_normals {
+            tex_flags |= 64;
         }
         let alpha_mode_id = match mat.alpha_mode {
             AlphaMode::Opaque => 0u32,

@@ -164,7 +164,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let tex_flags = u.flags.z;
 
     let raw_sheen = max(u.sheen_params.r, max(u.sheen_params.g, u.sheen_params.b));
-    let keep_world_normal = alpha_mode == 1u && raw_sheen > 0.0;
+    let keep_world_normal = (tex_flags & 64u) != 0u;
     var n = normalize(in.world_normal);
     if (!is_front && !keep_world_normal) {
         n = -n;
@@ -198,6 +198,14 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     if (mode == 8u) {
         let vn = normalize((u.view * vec4<f32>(n, 0.0)).xyz);
         return vec4<f32>(vec3<f32>(vn.x, -vn.y, vn.z) * 0.5 + 0.5, out_alpha);
+    }
+
+    if (mode == 9u) {
+        if (!is_front) {
+            return vec4<f32>(1.0, 0.0, 1.0, out_alpha);
+        }
+        let shade = 0.45 + 0.55 * abs(normalize(in.world_normal).y);
+        return vec4<f32>(vec3<f32>(0.22, 0.72, 0.35) * shade, out_alpha);
     }
 
     if (mode == 3u) {
