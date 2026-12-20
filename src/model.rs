@@ -144,6 +144,7 @@ pub struct LoadOptions {
     pub parts: Vec<String>,
     pub frame_parts: Vec<String>,
     pub hide_parts: Vec<String>,
+    pub only_parts: Vec<String>,
 }
 
 impl From<&CliOptions> for LoadOptions {
@@ -153,6 +154,7 @@ impl From<&CliOptions> for LoadOptions {
             parts: options.parts.clone(),
             frame_parts: options.frame_parts.clone(),
             hide_parts: options.hide_parts.clone(),
+            only_parts: options.only_parts.clone(),
         }
     }
 }
@@ -355,6 +357,17 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
             &gpu_instances,
             &mut primitives,
         );
+    }
+
+    if let (Some(meta), false) = (&parsed_meta, options.only_parts.is_empty()) {
+        let kept = metadata::matching_submesh_indices(meta, &options.only_parts);
+        if kept.is_empty() {
+            eprintln!(
+                "warning: only parts {:?} not found in metadata",
+                options.only_parts
+            );
+        }
+        primitives.retain(|p| kept.contains(&p.submesh_index));
     }
 
     if let (Some(meta), false) = (&parsed_meta, options.hide_parts.is_empty()) {

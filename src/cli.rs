@@ -238,6 +238,7 @@ pub struct CliOptions {
     pub parts: Vec<String>,
     pub frame_parts: Vec<String>,
     pub hide_parts: Vec<String>,
+    pub only_parts: Vec<String>,
     pub helpers: bool,
     pub list_parts: bool,
     pub list_joints: bool,
@@ -402,6 +403,10 @@ struct CliArgs {
     #[arg(long = "hide-part", value_name = "NAME", value_delimiter = ',')]
     hide_part: Vec<String>,
 
+    /// Show only named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
+    #[arg(long = "only-part", value_name = "NAME", value_delimiter = ',')]
+    only_part: Vec<String>,
+
     /// Draw bounding-box and coordinate-axis visualisation helpers (press H in interactive mode to toggle).
     #[arg(long)]
     helpers: bool,
@@ -526,6 +531,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         parts: parsed.part,
         frame_parts: parsed.frame_part,
         hide_parts: parsed.hide_part,
+        only_parts: parsed.only_part,
         helpers: parsed.helpers,
         list_parts: parsed.list_parts,
         list_joints: parsed.list_joints,
@@ -1723,5 +1729,22 @@ mod tests {
             .unwrap_err()
             .is_usage()
         );
+    }
+
+    #[test]
+    fn parses_only_part_repeatable_and_comma_separated() {
+        let model = valid_model().into_os_string();
+        let parsed = parse([
+            OsString::from("--only-part"),
+            OsString::from("head,torso"),
+            OsString::from("--only-part"),
+            OsString::from("left_arm"),
+            OsString::from("--hide-part"),
+            OsString::from("visor"),
+            model,
+        ])
+        .unwrap();
+        assert_eq!(parsed.only_parts, vec!["head", "torso", "left_arm"]);
+        assert_eq!(parsed.hide_parts, vec!["visor"]);
     }
 }

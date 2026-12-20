@@ -812,21 +812,18 @@ fn save_ktx2(
     };
     let generate_mips = ktx2_opts.mipmap
         && (ktx2_opts.mipmap_modes.is_empty() || ktx2_opts.mipmap_modes.contains(&mode));
-    let output = ctt::convert(
+    let bytes = ctt::convert_and_encode(
         ctt_image,
         ctt::ConvertSettings {
             format: Some(target_format),
-            container,
             allow_discarding_alpha: true,
             mipmap: generate_mips,
             mipmap_count: generate_mips.then_some(ktx2_opts.mipmap_count).flatten(),
             mipmap_filter,
             ..Default::default()
         },
+        container,
     )?;
-    let ctt::PipelineOutput::Encoded(bytes) = output else {
-        return Err("ctt did not produce encoded KTX2 bytes".into());
-    };
 
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;

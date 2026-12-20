@@ -274,6 +274,7 @@ mod tests {
             parts: Vec::new(),
             frame_parts: Vec::new(),
             hide_parts: Vec::new(),
+            only_parts: Vec::new(),
             helpers: false,
             list_parts: false,
             list_joints: false,
