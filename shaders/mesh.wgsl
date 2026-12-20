@@ -163,8 +163,10 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let alpha_mode = u.flags.y;
     let tex_flags = u.flags.z;
 
+    let raw_sheen = max(u.sheen_params.r, max(u.sheen_params.g, u.sheen_params.b));
+    let keep_world_normal = alpha_mode == 1u && raw_sheen > 0.0;
     var n = normalize(in.world_normal);
-    if (!is_front) {
+    if (!is_front && !keep_world_normal) {
         n = -n;
     }
 
@@ -183,7 +185,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     } else if (alpha_mode == 1u && use_a2c) {
         // Use derivative-based alpha-to-coverage without pixel dithering so layered masked
         // fur shells stay smooth along grazing-angle silhouettes.
-        let raw_sheen = max(u.sheen_params.r, max(u.sheen_params.g, u.sheen_params.b));
         let soft_factor = smoothstep(0.0, 0.18, raw_sheen);
         let alpha_fw = max(fwidth(base.a), 1e-4);
         let aa_width = max(alpha_fw * mix(1.0, 1.5, soft_factor), mix(1e-4, 0.08, soft_factor));
