@@ -162,9 +162,141 @@ impl From<&CliOptions> for LoadOptions {
 }
 
 pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, String> {
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("ulam"))
+    {
+        return load_ulam_scene(path, options);
+    }
     let raw = fs::read(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
     let patched = texture_ext::patch_gltf_bytes(path, raw);
-    let gltf = gltf::Gltf::from_slice(&patched)
+    load_model_from_bytes(path, &patched, options)
+}
+
+fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, String> {
+    let placements = ulam::resolve_scene(path, None)
+        .map_err(|e| format!("failed to resolve ulam scene {}: {e}", path.display()))?;
+    if placements.is_empty() {
+        return Err(format!(
+            "ulam scene {} produced no @asset placements (did you run `ulam --export-assets` and mark assets with `@asset`?)",
+            path.display()
+        ));
+    }
+
+    let mut raw_cache: HashMap<std::path::PathBuf, Vec<u8>> = HashMap::new();
+    let mut primitives: Vec<LoadedPrimitive> = Vec::new();
+    let mut materials: Vec<MaterialData> = Vec::new();
+    let mut textures: Vec<TextureData> = Vec::new();
+    let mut joints: Vec<JointInfo> = Vec::new();
+    let mut submesh_offset = 0usize;
+
+    for placement in &placements {
+        let patched = match raw_cache.get(&placement.path) {
+            Some(bytes) => bytes.as_slice(),
+            None => {
+                if !placement.path.exists() {
+                    return Err(format!(
+                        "missing exported asset '{}' for `{}` — run `ulam --export-assets {}` first",
+                        placement.path.display(),
+                        placement.key,
+                        path.display()
+                    ));
+                }
+                let raw = fs::read(&placement.path).map_err(|e| {
+                    format!("failed to read asset {}: {e}", placement.path.display())
+                })?;
+                let patched = texture_ext::patch_gltf_bytes(&placement.path, raw);
+                raw_cache.insert(placement.path.clone(), patched);
+                raw_cache.get(&placement.path).unwrap().as_slice()
+            }
+        };
+
+        let mut placement_poses: Vec<JointPose> = placement
+            .poses
+            .iter()
+            .map(|p| JointPose {
+                joint: p.joint.clone(),
+                rotation: glam::Quat::from_euler(
+                    glam::EulerRot::YXZ,
+                    p.yaw_deg.to_radians(),
+                    p.pitch_deg.to_radians(),
+                    p.roll_deg.to_radians(),
+                ),
+            })
+            .collect();
+        let placement_key_lower = placement.key.to_ascii_lowercase();
+        for cli_pose in &options.poses {
+            let raw_name = cli_pose.joint.to_ascii_lowercase();
+            if let Some((scope, joint)) = raw_name.split_once('/') {
+                if scope == placement_key_lower {
+                    placement_poses.push(JointPose {
+                        joint: joint.to_string(),
+                        rotation: cli_pose.rotation,
+                    });
+                }
+            } else {
+                placement_poses.push(cli_pose.clone());
+            }
+        }
+
+        let part_options = LoadOptions {
+            poses: placement_poses,
+            parts: Vec::new(),
+            frame_parts: Vec::new(),
+            hide_parts: options.hide_parts.clone(),
+            only_parts: options.only_parts.clone(),
+        };
+
+        let loaded = load_model_from_bytes(&placement.path, patched, &part_options)?;
+        let placement_mat = Mat4::from_cols_array(&placement.transform.0).transpose();
+
+        let tex_offset = textures.len();
+        let mat_offset = materials.len();
+        textures.extend(loaded.textures);
+        for mut mat in loaded.materials {
+            mat.base_color_texture = mat.base_color_texture.map(|i| i + tex_offset);
+            mat.metallic_roughness_texture = mat.metallic_roughness_texture.map(|i| i + tex_offset);
+            mat.normal_texture = mat.normal_texture.map(|i| i + tex_offset);
+            mat.emissive_texture = mat.emissive_texture.map(|i| i + tex_offset);
+            mat.occlusion_texture = mat.occlusion_texture.map(|i| i + tex_offset);
+            materials.push(mat);
+        }
+        let mut max_submesh_in_part = 0usize;
+        for mut prim in loaded.primitives {
+            prim.transform = placement_mat * prim.transform;
+            prim.material_index += mat_offset;
+            max_submesh_in_part = max_submesh_in_part.max(prim.submesh_index + 1);
+            prim.submesh_index += submesh_offset;
+            primitives.push(prim);
+        }
+        submesh_offset += max_submesh_in_part;
+        for j in loaded.joints {
+            joints.push(JointInfo {
+                name: j.name.map(|n| format!("{}/{n}", placement.key)),
+                parent_label: j.parent_label,
+            });
+        }
+    }
+
+    let (bounds, points) = measure_primitives(&primitives, &[]);
+    Ok(LoadedModel {
+        primitives,
+        materials,
+        textures,
+        bounds,
+        points,
+        metadata: None,
+        joints,
+        selected_parts: Vec::new(),
+    })
+}
+
+fn load_model_from_bytes(
+    path: &Path,
+    patched: &[u8],
+    options: &LoadOptions,
+) -> Result<LoadedModel, String> {
+    let gltf = gltf::Gltf::from_slice(patched)
         .map_err(|e| format!("failed to parse {}: {e}", path.display()))?;
 
     let dir = path.parent().unwrap_or(Path::new(""));
@@ -175,12 +307,31 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
         .or_else(|| gltf.scenes().next())
         .ok_or_else(|| "file contains no scenes".to_string())?;
 
-    // Collect skeleton joints across all skins in the glTF.
+    // Collect skeleton joints across all skins in the glTF, tracking each joint's owning skin name.
     let mut joint_nodes: Vec<usize> = Vec::new();
+    let mut joint_skin_names: HashMap<usize, Vec<String>> = HashMap::new();
+    let mut skin_node_names: HashMap<usize, String> = HashMap::new();
+    for node in gltf.nodes() {
+        if let (Some(skin), Some(name)) = (node.skin(), node.name()) {
+            skin_node_names
+                .entry(skin.index())
+                .or_insert_with(|| name.to_ascii_lowercase());
+        }
+    }
     for skin in gltf.skins() {
+        let skin_label = skin
+            .name()
+            .map(str::to_ascii_lowercase)
+            .or_else(|| skin_node_names.get(&skin.index()).cloned());
         for joint in skin.joints() {
             if !joint_nodes.contains(&joint.index()) {
                 joint_nodes.push(joint.index());
+            }
+            if let Some(ref label) = skin_label {
+                joint_skin_names
+                    .entry(joint.index())
+                    .or_default()
+                    .push(label.clone());
             }
         }
     }
@@ -220,12 +371,24 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
         })
         .collect();
 
-    // Compute pose overrides per node index.
+    // Compute pose overrides per node index (supports optional `<skin_or_node>/<joint>` scoping).
     let mut pose_rotations: HashMap<usize, Quat> = HashMap::new();
     for pose in &options.poses {
-        let target = pose.joint.to_ascii_lowercase();
+        let target_raw = pose.joint.to_ascii_lowercase();
+        let (scope, target) = match target_raw.split_once('/') {
+            Some((s, j)) => (Some(s), j),
+            None => (None, target_raw.as_str()),
+        };
         let mut matched = false;
         for &ni in &joint_nodes {
+            if let Some(scope_name) = scope {
+                let in_scope = joint_skin_names
+                    .get(&ni)
+                    .is_some_and(|names| names.iter().any(|n| n == scope_name));
+                if !in_scope {
+                    continue;
+                }
+            }
             if let Some(node) = gltf.nodes().nth(ni)
                 && node
                     .name()
