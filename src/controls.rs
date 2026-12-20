@@ -14,7 +14,7 @@ use glbviewer::{
 const ROTATE_SPEED: f32 = 0.01;
 
 /// Magnification change per line scrolled (one notch of a typical wheel).
-const ZOOM_PER_LINE: f32 = 1.1;
+const ZOOM_PER_LINE: f32 = 1.01;
 
 #[cfg(test)]
 const PIXELS_PER_LINE: f32 = 100.0;

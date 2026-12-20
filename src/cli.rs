@@ -316,7 +316,7 @@ struct CliArgs {
     model: PathBuf,
 
     /// Save a single render to a .png or .ktx2 file without opening a window.
-    #[arg(long, value_name = "FILE.PNG|FILE.KTX2", value_parser = parse_output_path)]
+    #[arg(short = 'o', long, value_name = "FILE.PNG|FILE.KTX2", value_parser = parse_output_path)]
     output: Option<PathBuf>,
 
     /// Overwrite existing output files instead of failing.
@@ -968,6 +968,20 @@ mod tests {
         let dir = std::env::temp_dir();
         let err = parse([dir.into_os_string()]).unwrap_err();
         assert!(matches!(err, CliError::NotAFile(_)));
+    }
+
+    #[test]
+    fn parses_short_output_flag() {
+        let model_path = valid_model();
+        let output_path = std::env::temp_dir().join("render_short.png");
+        let options = parse([
+            model_path.into_os_string(),
+            OsString::from("-o"),
+            output_path.clone().into_os_string(),
+        ])
+        .unwrap();
+
+        assert_eq!(options.output, Some(output_path));
     }
 
     #[test]
