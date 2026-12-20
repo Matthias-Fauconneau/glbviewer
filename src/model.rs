@@ -211,8 +211,19 @@ fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, St
             }
         };
 
-        let mut placement_poses: Vec<JointPose> = placement
-            .poses
+        let mut resolved_poses = placement.poses.clone();
+        if !placement.ik_targets.is_empty() {
+            let joint_defs = extract_joint_defs_from_glb(patched);
+            if !joint_defs.is_empty() {
+                for ik_target in &placement.ik_targets {
+                    let overrides =
+                        ulam::surface::solve_two_bone_ik(&joint_defs, &resolved_poses, ik_target);
+                    resolved_poses.extend(overrides);
+                }
+            }
+        }
+
+        let mut placement_poses: Vec<JointPose> = resolved_poses
             .iter()
             .map(|p| JointPose {
                 joint: p.joint.clone(),
@@ -289,6 +300,74 @@ fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, St
         joints,
         selected_parts: Vec::new(),
     })
+}
+
+fn extract_joint_defs_from_glb(patched: &[u8]) -> Vec<ulam::surface::JointDef> {
+    let Ok(gltf) = gltf::Gltf::from_slice(patched) else {
+        return Vec::new();
+    };
+    let Some(skin) = gltf.skins().next() else {
+        return Vec::new();
+    };
+    let skin_nodes: Vec<gltf::Node> = skin.joints().collect();
+    if skin_nodes.is_empty() {
+        return Vec::new();
+    }
+    let mut node_to_joint = std::collections::HashMap::with_capacity(skin_nodes.len());
+    for (idx, node) in skin_nodes.iter().enumerate() {
+        node_to_joint.insert(node.index(), idx as i32);
+    }
+    let mut parent_of = vec![-1i32; skin_nodes.len()];
+    for node in &skin_nodes {
+        let p_idx = node_to_joint[&node.index()];
+        for child in node.children() {
+            if let Some(&c_idx) = node_to_joint.get(&child.index()) {
+                parent_of[c_idx as usize] = p_idx;
+            }
+        }
+    }
+    let local_pos: Vec<[f32; 3]> = skin_nodes
+        .iter()
+        .map(|node| node.transform().decomposed().0)
+        .collect();
+    let mut world_pos = vec![[0.0f32; 3]; skin_nodes.len()];
+    let mut computed = vec![false; skin_nodes.len()];
+    for _ in 0..skin_nodes.len() {
+        let mut progressed = false;
+        for i in 0..skin_nodes.len() {
+            if computed[i] {
+                continue;
+            }
+            let p = parent_of[i];
+            if p < 0 {
+                world_pos[i] = local_pos[i];
+                computed[i] = true;
+                progressed = true;
+            } else if computed[p as usize] {
+                let pp = world_pos[p as usize];
+                world_pos[i] = [
+                    pp[0] + local_pos[i][0],
+                    pp[1] + local_pos[i][1],
+                    pp[2] + local_pos[i][2],
+                ];
+                computed[i] = true;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    skin_nodes
+        .iter()
+        .enumerate()
+        .map(|(i, node)| ulam::surface::JointDef {
+            name: node.name().unwrap_or("").to_string(),
+            parent: parent_of[i],
+            position: world_pos[i],
+            radius: 0.1,
+        })
+        .collect()
 }
 
 fn load_model_from_bytes(
