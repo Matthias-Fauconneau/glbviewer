@@ -160,6 +160,8 @@ impl Widget for ViewerWidget {
             Event::Key(ch) => {
                 if *ch == '⇧' {
                     self.state.shift_held = !self.state.shift_held;
+                } else if *ch == 'p' {
+                    println!("{}", self.state.format_view_cli_args());
                 } else {
                     let had_selection = !self.state.selected_parts.is_empty();
                     if self.state.handle_key(*ch) {

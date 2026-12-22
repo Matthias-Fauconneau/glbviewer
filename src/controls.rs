@@ -186,6 +186,50 @@ impl ViewerState {
         };
     }
 
+    /// Formats the current camera view as copy-pastable CLI arguments.
+    pub fn format_view_cli_args(&self) -> String {
+        let (yaw_deg, pitch_deg, roll_deg) = match self.view_control {
+            ViewControl::Turntable => (
+                self.turntable.yaw.to_degrees(),
+                self.turntable.pitch.to_degrees(),
+                0.0,
+            ),
+            ViewControl::Orbital => {
+                let (yaw, negative_pitch, roll) = self.transform.rotation.to_euler(EulerRot::YXZ);
+                (
+                    yaw.to_degrees(),
+                    (-negative_pitch).to_degrees(),
+                    roll.to_degrees(),
+                )
+            }
+        };
+
+        let yaw_deg = round_tiny_to_zero(yaw_deg, 0.005);
+        let pitch_deg = round_tiny_to_zero(pitch_deg, 0.005);
+        let roll_deg = round_tiny_to_zero(roll_deg, 0.005);
+
+        let mut arguments = if roll_deg != 0.0 {
+            format!("--view {yaw_deg:.2},{pitch_deg:.2},{roll_deg:.2}")
+        } else {
+            format!("--view {yaw_deg:.2},{pitch_deg:.2}")
+        };
+
+        let default_target = self.bounds.map_or(Vec3::ZERO, |bounds| bounds.center);
+        let target = self.orbit_target();
+        if !target.abs_diff_eq(default_target, 1e-4) {
+            let target_x = round_tiny_to_zero(target.x, 5e-5);
+            let target_y = round_tiny_to_zero(target.y, 5e-5);
+            let target_z = round_tiny_to_zero(target.z, 5e-5);
+            arguments.push_str(&format!(" --target {target_x:.4},{target_y:.4},{target_z:.4}"));
+        }
+
+        if (self.zoom.0 - 1.0).abs() > 1e-3 {
+            arguments.push_str(&format!(" --zoom {:.3}", self.zoom.0));
+        }
+
+        arguments
+    }
+
     pub fn handle_key(&mut self, key: char) -> bool {
         match key {
             'u' => self.mode.toggle(RenderMode::UvGrid),
@@ -205,6 +249,10 @@ impl ViewerState {
         }
         true
     }
+}
+
+fn round_tiny_to_zero(value: f32, epsilon: f32) -> f32 {
+    if value.abs() < epsilon { 0.0 } else { value }
 }
 
 pub fn world_height_at_target(
@@ -443,5 +491,46 @@ mod tests {
         assert_eq!(state.pan.0, Vec3::ZERO);
         assert_eq!(state.transform.rotation, old_rotation);
         assert!((state.transform.translation - state.orbit_target()).abs_diff_eq(old_offset, 1e-5));
+    }
+
+    #[test]
+    fn format_view_cli_args_default_omits_target_and_zoom() {
+        let state = test_state();
+        assert_eq!(state.format_view_cli_args(), "--view 0.00,0.00");
+    }
+
+    #[test]
+    fn format_view_cli_args_includes_target_and_zoom_when_changed() {
+        let mut state = test_state();
+        state.orbit(Vec2::new(40.0, 30.0));
+        state.pan_view(Vec2::new(20.0, 10.0), Vec2::new(512.0, 384.0));
+        state.zoom_lines(10.0);
+
+        let formatted = state.format_view_cli_args();
+        assert!(formatted.starts_with("--view "), "{formatted}");
+        assert!(formatted.contains(" --target "), "{formatted}");
+        assert!(formatted.contains(" --zoom "), "{formatted}");
+
+        let mut args: Vec<std::ffi::OsString> =
+            formatted.split_whitespace().map(Into::into).collect();
+        args.push("examples/cube.gltf".into());
+        let parsed = glbviewer::cli::parse(args).expect("printed args should parse");
+        assert!(parsed.target.is_some());
+        assert!(parsed.zoom.is_some());
+    }
+
+    #[test]
+    fn format_view_cli_args_includes_roll_in_orbital_mode() {
+        let mut state = test_state();
+        state.handle_key('t');
+        state.orbit(Vec2::new(80.0, 50.0));
+        state.orbit(Vec2::new(-30.0, 40.0));
+
+        let formatted = state.format_view_cli_args();
+        let view_value = formatted
+            .strip_prefix("--view ")
+            .expect("should start with --view ");
+        let components: Vec<&str> = view_value.split(',').collect();
+        assert_eq!(components.len(), 3, "expected yaw,pitch,roll: {formatted}");
     }
 }
