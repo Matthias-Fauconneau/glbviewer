@@ -235,7 +235,6 @@ impl ViewerState {
             'u' => self.mode.toggle(RenderMode::UvGrid),
             'n' => self.mode.toggle(RenderMode::Normals),
             'v' => self.mode.toggle(RenderMode::ViewNormals),
-            'y' => self.mode.toggle(RenderMode::WorldY),
             'a' => self.mode.toggle(RenderMode::Albedo),
             's' => self.mode.toggle(RenderMode::Shadow),
             'k' => self.mode.toggle(RenderMode::Clay),
@@ -294,7 +293,7 @@ mod tests {
     use std::f32::consts::FRAC_PI_4;
 
     use super::*;
-    use glbviewer::cli::{Ktx2Options, ModelPath, RenderSize, ViewAngle};
+    use glbviewer::cli::{ModelPath, RenderSize, ViewAngle};
 
     fn test_options() -> CliOptions {
         CliOptions {
@@ -302,10 +301,9 @@ mod tests {
                 dir: ".".into(),
                 file: "model.glb".into(),
             },
-            output: None,
+            outputs: Vec::new(),
             overwrite: false,
             size: RenderSize::default(),
-            resolution: None,
             view: ViewAngle::default(),
             light: None,
             lighting: glbviewer::lighting::LightingSettings::default(),
@@ -327,7 +325,6 @@ mod tests {
             list_parts: false,
             list_joints: false,
             poses: Vec::new(),
-            ktx2: Ktx2Options::default(),
             passes: Vec::new(),
         }
     }
@@ -457,8 +454,6 @@ mod tests {
         assert_eq!(state.mode, RenderMode::Lit);
         state.handle_key('n');
         assert_eq!(state.mode, RenderMode::Normals);
-        state.handle_key('y');
-        assert_eq!(state.mode, RenderMode::WorldY);
         state.handle_key('a');
         assert_eq!(state.mode, RenderMode::Albedo);
         state.handle_key('s');

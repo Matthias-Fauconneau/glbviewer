@@ -208,11 +208,6 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         return vec4<f32>(vec3<f32>(0.22, 0.72, 0.35) * shade, out_alpha);
     }
 
-    if (mode == 3u) {
-        let y = clamp(in.world_pos.y * u.camera_pos_and_y_scale.w, 0.0, 1.0);
-        return vec4<f32>(y, y, y, out_alpha);
-    }
-
     if (mode == 7u) {
         let d = clamp(1.0 - in.clip_pos.z, 0.0, 1.0);
         return vec4<f32>(d, d, d, out_alpha);

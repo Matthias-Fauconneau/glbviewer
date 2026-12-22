@@ -18,7 +18,6 @@ glbviewer --light -45,60 path/to/model.glb
 glbviewer --view-control orbital path/to/model.glb
 glbviewer --mode uv-grid path/to/model.glb
 glbviewer --mode normals path/to/model.glb
-glbviewer --mode world-y path/to/model.glb
 glbviewer --mode albedo path/to/model.glb
 glbviewer --mode shadow path/to/model.glb
 glbviewer --ortho path/to/model.glb

@@ -116,8 +116,6 @@ pub enum RenderMode {
     Albedo,
     /// World-space surface normals `(n.x, n.z, n.y)` mapped from `[-1, 1]` to `[0, 1]`.
     Normals,
-    /// Raw world-space Y height clamped to `[0, 1]`.
-    WorldY,
     /// Procedural UV test/debug grid texture.
     UvGrid,
     /// Directional sun shadow-map visibility (1.0 in light, 0.0 in shadow).
@@ -144,7 +142,6 @@ impl RenderMode {
             Self::Lit => "lit",
             Self::Albedo => "albedo",
             Self::Normals => "normals",
-            Self::WorldY => "world-y",
             Self::UvGrid => "uv-grid",
             Self::Shadow => "shadow",
             Self::Clay => "clay",
@@ -160,13 +157,13 @@ impl RenderMode {
     }
 }
 
-/// A single `(view, light, mode)` offscreen render pass and its resolved output path.
+/// A single `(view, light, mode)` offscreen render pass and its resolved output paths.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RenderPass {
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
     pub mode: RenderMode,
-    pub output: PathBuf,
+    pub outputs: Vec<PathBuf>,
 }
 
 /// Parsed `--view` value with both its camera angles and canonical label.
@@ -183,34 +180,6 @@ struct LightSpec {
     angle: Option<LightAngle>,
 }
 
-/// Mipmap downsampling filter for `.ktx2` output.
-#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Ktx2MipmapFilter {
-    Nearest,
-    #[default]
-    Triangle,
-    CatmullRom,
-    Gaussian,
-    Lanczos3,
-}
-
-/// Texture compression options for `.ktx2` output via `ctt`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Ktx2Options {
-    /// Target format (e.g. `intel_bc7`, `bc5`, `bc4`); `None` uses per-mode defaults.
-    pub format: Option<String>,
-    /// Enable Zstandard supercompression for KTX2 output.
-    pub zstd: bool,
-    /// Generate mipmaps for KTX2 output.
-    pub mipmap: bool,
-    /// If non-empty, generate mipmaps only for these render modes.
-    pub mipmap_modes: Vec<RenderMode>,
-    /// Number of mip levels (including base); implies `--mipmap`.
-    pub mipmap_count: Option<usize>,
-    /// Downsampling filter for mipmap generation.
-    pub mipmap_filter: Ktx2MipmapFilter,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct JointPose {
     pub joint: String,
@@ -221,10 +190,9 @@ pub struct JointPose {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CliOptions {
     pub model: ModelPath,
-    pub output: Option<PathBuf>,
+    pub outputs: Vec<PathBuf>,
     pub overwrite: bool,
     pub size: RenderSize,
-    pub resolution: Option<u32>,
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
     pub lighting: LightingSettings,
@@ -246,7 +214,6 @@ pub struct CliOptions {
     pub list_parts: bool,
     pub list_joints: bool,
     pub poses: Vec<JointPose>,
-    pub ktx2: Ktx2Options,
     pub passes: Vec<RenderPass>,
 }
 
@@ -303,44 +270,33 @@ impl std::error::Error for CliError {}
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
     after_long_help = "Saved renders have a transparent background whose hidden RGB values are set to a colour chosen per render to contrast with the model, are fitted tightly to the model and trimmed of empty borders, and never overwrite existing files.\n\
         With --output, --view, --light, and --mode may be repeated to render the Cartesian\n\
-        product of all (view, light, mode) passes. Placeholders {view}, {light}, and {mode} in\n\
-        --output are expanded per pass; if omitted with multiple passes,\n\
-        -{view}-{mode} (or -{view}-{light}-{mode} when --light is repeated) is appended\n\
-        before .png. With --output, --mode normals saves a 16-bit PNG, --mode world-y\n\
-        saves a single-channel 16-bit grayscale PNG, and --mode shadow outputs\n\
-        directional sun shadow-map visibility without diffuse shading."
+        product of all (view, light, mode) passes. --output may also be repeated to save\n\
+        each rendered pass (or contact sheet with --sheet) to multiple files. Placeholders\n\
+        {view}, {light}, and {mode} in --output are expanded per pass; if omitted with\n\
+        multiple passes, -{view}-{mode} (or -{view}-{light}-{mode} when --light is repeated)\n\
+        is appended before .png. With --output, --mode normals saves a 16-bit PNG, and\n\
+        --mode shadow outputs directional sun shadow-map visibility without diffuse shading."
 )]
 struct CliArgs {
     /// Path to the .glb or .gltf model file.
     #[arg(value_name = "MODEL")]
     model: PathBuf,
 
-    /// Save a single render to a .png or .ktx2 file without opening a window.
-    #[arg(short = 'o', long, value_name = "FILE.PNG|FILE.KTX2", value_parser = parse_output_path)]
-    output: Option<PathBuf>,
+    /// Save renders to .png file(s) without opening a window (repeatable).
+    #[arg(short = 'o', long = "output", value_name = "FILE.PNG", value_parser = parse_output_path)]
+    outputs: Vec<PathBuf>,
 
     /// Overwrite existing output files instead of failing.
-    #[arg(short = 'f', long, requires = "output")]
+    #[arg(short = 'f', long, requires = "outputs")]
     overwrite: bool,
 
     /// Output image dimensions as <SIZE> (square) or <WIDTHxHEIGHT>; the model is fitted tightly to this size and empty borders are trimmed, so saved images may be smaller; supports math expressions [default: 512x384].
-    #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "output", value_parser = parse_size)]
+    #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "outputs", value_parser = parse_size)]
     size: Option<RenderSize>,
 
-    /// Base pixel resolution for --ortho renders; fits the view-space bounding box without lowering resolution and writes sidecar .json metadata.
-    #[arg(
-        long,
-        value_name = "SIZE",
-        requires = "output",
-        requires = "ortho",
-        conflicts_with = "size",
-        value_parser = parse_resolution
-    )]
-    resolution: Option<u32>,
-
-    /// Initial camera/view orientation (repeatable with --output): preset (front, back, left, right, top, bottom, iso/isometric) or <YAW,PITCH[,ROLL]> in degrees [default: front].
-    #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_spec)]
-    view: Vec<ViewSpec>,
+    /// Initial camera/view orientation (repeatable with --output): preset(s) (front, back, left, right, top, bottom, iso/isometric; comma-separated allowed) or <YAW,PITCH[,ROLL]> in degrees [default: front].
+    #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_specs)]
+    view: Vec<Vec<ViewSpec>>,
 
     /// Directional sun angle (repeatable with --output) as <YAW,PITCH> in degrees in scene space [default: angled overhead from (2, 4, 3)].
     #[arg(long = "light", value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
@@ -375,7 +331,7 @@ struct CliArgs {
     wireframe: bool,
 
     /// Composite multiple --output passes into a single contact-sheet PNG instead of separate files.
-    #[arg(long, requires = "output")]
+    #[arg(long, requires = "outputs")]
     sheet: bool,
 
     /// Use an orthographic projection instead of perspective.
@@ -430,33 +386,9 @@ struct CliArgs {
     #[arg(long, allow_hyphen_values = true, value_parser = parse_zoom)]
     zoom: Option<f32>,
 
-    /// MSAA sample count (1, 2, 4, or 8); defaults to 1 for albedo, normals, and world-y, 4 otherwise.
+    /// MSAA sample count (1, 2, 4, or 8); defaults to 1 for albedo, normals, view-normals, and depth, 4 otherwise.
     #[arg(long, value_name = "SAMPLES", value_parser = parse_msaa)]
     msaa: Option<Msaa>,
-
-    /// Target compressed format for .ktx2 output (e.g. intel_bc7, bc5, bc4) [default: intel_bc7 for lit/albedo/uv-grid, bc5 for normals, bc4 for world-y/shadow].
-    #[arg(long, value_name = "FORMAT", requires = "output", value_parser = parse_ktx2_format)]
-    ktx2_format: Option<String>,
-
-    /// Enable Zstandard supercompression for .ktx2 output.
-    #[arg(long, requires = "output")]
-    zstd: bool,
-
-    /// Generate mipmaps for .ktx2 output.
-    #[arg(long, requires = "output")]
-    mipmap: bool,
-
-    /// Restrict .ktx2 mipmap generation to specific --mode values (repeatable); implies --mipmap [default: all modes].
-    #[arg(long = "mipmap-mode", value_enum, ignore_case = true, requires = "output")]
-    mipmap_mode: Vec<RenderMode>,
-
-    /// Number of mip levels (including base) for .ktx2 output; implies --mipmap [default: full mip chain down to 1x1].
-    #[arg(long, value_name = "COUNT", requires = "output", value_parser = parse_mipmap_count)]
-    mipmap_count: Option<usize>,
-
-    /// Downsampling filter for .ktx2 mipmaps.
-    #[arg(long, value_enum, ignore_case = true, requires = "output", default_value_t = Ktx2MipmapFilter::Triangle)]
-    mipmap_filter: Ktx2MipmapFilter,
 }
 
 /// Parses arguments (excluding the program name) and validates the model path.
@@ -464,13 +396,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let parsed = CliArgs::try_parse_from(std::iter::once(OsString::from("glbviewer")).chain(args))
         .map_err(CliError::Clap)?;
 
-    let views = if parsed.view.is_empty() {
+    let views: Vec<ViewSpec> = if parsed.view.is_empty() {
         vec![ViewSpec {
             name: "front".to_string(),
             angle: ViewAngle::default(),
         }]
     } else {
-        parsed.view
+        parsed.view.into_iter().flatten().collect()
     };
     let lights = if parsed.light.is_empty() {
         vec![LightSpec {
@@ -493,16 +425,17 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         parsed.mode
     };
 
-    if parsed.output.is_none() && (views.len() > 1 || lights.len() > 1 || modes.len() > 1) {
+    if parsed.outputs.is_empty() && (views.len() > 1 || lights.len() > 1 || modes.len() > 1) {
         return Err(CliError::Clap(CliArgs::command().error(
             ErrorKind::ArgumentConflict,
             "multiple --view, --light, or --mode values require --output",
         )));
     }
 
-    let passes = match parsed.output.as_deref() {
-        Some(template) => resolve_passes(template, &views, &lights, &modes)?,
-        None => Vec::new(),
+    let passes = if parsed.outputs.is_empty() {
+        Vec::new()
+    } else {
+        resolve_passes(&parsed.outputs, &views, &lights, &modes)?
     };
 
     let lighting = LightingSettings::from_preset(parsed.light_preset).with_overrides(
@@ -514,10 +447,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let model = resolve_model(parsed.model)?;
     Ok(CliOptions {
         model,
-        output: parsed.output,
+        outputs: parsed.outputs,
         overwrite: parsed.overwrite,
         size: parsed.size.unwrap_or_default(),
-        resolution: parsed.resolution,
         view: views[0].angle,
         light: lights[0].angle,
         lighting,
@@ -539,20 +471,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         list_parts: parsed.list_parts,
         list_joints: parsed.list_joints,
         poses: parsed.pose,
-        ktx2: Ktx2Options {
-            format: parsed.ktx2_format,
-            zstd: parsed.zstd,
-            mipmap: parsed.mipmap || parsed.mipmap_count.is_some() || !parsed.mipmap_mode.is_empty(),
-            mipmap_modes: parsed.mipmap_mode,
-            mipmap_count: parsed.mipmap_count,
-            mipmap_filter: parsed.mipmap_filter,
-        },
         passes,
     })
 }
 
 fn resolve_passes(
-    template: &Path,
+    templates: &[PathBuf],
     views: &[ViewSpec],
     lights: &[LightSpec],
     modes: &[RenderMode],
@@ -575,28 +499,32 @@ fn resolve_passes(
             };
             let include_light_in_suffix = mode.uses_light() && lights.len() > 1;
             for light in mode_lights {
-                let output = resolve_output_path(
-                    template,
-                    &view.name,
-                    &light.name,
-                    mode.as_str(),
-                    multi_pass,
-                    include_light_in_suffix,
-                );
-                if !seen_paths.insert(output.clone()) {
-                    return Err(CliError::Clap(CliArgs::command().error(
-                        ErrorKind::ValueValidation,
-                        format!(
-                            "multiple passes resolve to the same output path: {}; include {{view}}, {{light}}, and {{mode}} in --output",
-                            output.display()
-                        ),
-                    )));
+                let mut outputs = Vec::with_capacity(templates.len());
+                for template in templates {
+                    let output = resolve_output_path(
+                        template,
+                        &view.name,
+                        &light.name,
+                        mode.as_str(),
+                        multi_pass,
+                        include_light_in_suffix,
+                    );
+                    if !seen_paths.insert(output.clone()) {
+                        return Err(CliError::Clap(CliArgs::command().error(
+                            ErrorKind::ValueValidation,
+                            format!(
+                                "multiple passes resolve to the same output path: {}; include {{view}}, {{light}}, and {{mode}} in --output",
+                                output.display()
+                            ),
+                        )));
+                    }
+                    outputs.push(output);
                 }
                 passes.push(RenderPass {
                     view: view.angle,
                     light: light.angle,
                     mode,
-                    output,
+                    outputs,
                 });
             }
         }
@@ -647,101 +575,113 @@ fn resolve_output_path(
 
 fn parse_output_path(value: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(value);
-    if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
-        ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("ktx2")
-    }) {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("png"))
+    {
         Ok(path)
     } else {
-        Err(format!("output path must end with .png or .ktx2: {value}"))
+        Err(format!("output path must end with .png: {value}"))
     }
 }
 
-fn parse_ktx2_format(value: &str) -> Result<String, String> {
-    ctt::parse_format(value)
-        .map(|_| value.to_string())
-        .map_err(|err| format!("invalid --ktx2-format '{value}': {err}"))
-}
-
-fn parse_mipmap_count(value: &str) -> Result<usize, String> {
-    let count: usize = value
-        .parse()
-        .map_err(|_| format!("invalid --mipmap-count '{value}'"))?;
-    if count == 0 {
-        return Err("--mipmap-count must be at least 1".to_string());
+fn parse_view_specs(value: &str) -> Result<Vec<ViewSpec>, String> {
+    if let Ok(single) = parse_view_spec(value) {
+        return Ok(vec![single]);
     }
-    Ok(count)
+    if value.contains(',') {
+        let mut specs = Vec::new();
+        for item in value.split(',') {
+            let trimmed = item.trim();
+            specs.push(parse_named_view_spec(trimmed).ok_or_else(|| {
+                format!("invalid view '{value}'")
+            })?);
+        }
+        if !specs.is_empty() {
+            return Ok(specs);
+        }
+    }
+    Err(format!("invalid view '{value}'"))
 }
 
-fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
+fn parse_named_view_spec(value: &str) -> Option<ViewSpec> {
     let lower = value.trim().to_ascii_lowercase();
-    let parsed = match lower.as_str() {
-        "front" => Some((
+    let (name, angle) = match lower.as_str() {
+        "front" => (
             "front".to_string(),
             ViewAngle {
                 yaw_deg: 0.0,
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
             },
-        )),
-        "back" => Some((
+        ),
+        "back" => (
             "back".to_string(),
             ViewAngle {
                 yaw_deg: 180.0,
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
             },
-        )),
-        "left" => Some((
+        ),
+        "left" => (
             "left".to_string(),
             ViewAngle {
                 yaw_deg: -90.0,
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
             },
-        )),
-        "right" => Some((
+        ),
+        "right" => (
             "right".to_string(),
             ViewAngle {
                 yaw_deg: 90.0,
                 pitch_deg: 0.0,
                 roll_deg: 0.0,
             },
-        )),
-        "top" => Some((
+        ),
+        "top" => (
             "top".to_string(),
             ViewAngle {
                 yaw_deg: 0.0,
                 pitch_deg: 90.0,
                 roll_deg: 0.0,
             },
-        )),
-        "bottom" => Some((
+        ),
+        "bottom" => (
             "bottom".to_string(),
             ViewAngle {
                 yaw_deg: 0.0,
                 pitch_deg: -90.0,
                 roll_deg: 0.0,
             },
-        )),
-        "iso" | "isometric" => Some((lower, ViewAngle::ISOMETRIC)),
-        _ => parse_yaw_pitch_roll(value).map(|(yaw_deg, pitch_deg, roll_deg)| {
+        ),
+        "iso" | "isometric" => (lower, ViewAngle::ISOMETRIC),
+        _ => return None,
+    };
+    Some(ViewSpec { name, angle })
+}
+
+fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
+    if let Some(named) = parse_named_view_spec(value) {
+        return Ok(named);
+    }
+    parse_yaw_pitch_roll(value)
+        .map(|(yaw_deg, pitch_deg, roll_deg)| {
             let name = if roll_deg == 0.0 {
                 format!("{yaw_deg},{pitch_deg}")
             } else {
                 format!("{yaw_deg},{pitch_deg},{roll_deg}")
             };
-            (
+            ViewSpec {
                 name,
-                ViewAngle {
+                angle: ViewAngle {
                     yaw_deg,
                     pitch_deg,
                     roll_deg,
                 },
-            )
-        }),
-    };
-    parsed
-        .map(|(name, angle)| ViewSpec { name, angle })
+            }
+        })
         .ok_or_else(|| format!("invalid view '{value}'"))
 }
 
@@ -819,10 +759,6 @@ fn parse_size_dimension(value: &str) -> Option<u32> {
         && parsed <= u32::MAX as f64
         && parsed.fract() == 0.0)
         .then_some(parsed as u32)
-}
-
-fn parse_resolution(value: &str) -> Result<u32, String> {
-    parse_size_dimension(value).ok_or_else(|| format!("invalid resolution '{value}'"))
 }
 
 fn parse_scale(value: &str) -> Result<f32, String> {
@@ -981,7 +917,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(options.output, Some(output_path));
+        assert_eq!(options.outputs, vec![output_path]);
     }
 
     #[test]
@@ -997,7 +933,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(options.output, Some(output_path));
+        assert_eq!(options.outputs, vec![output_path]);
         assert_eq!(
             options.size,
             RenderSize {
@@ -1019,7 +955,7 @@ mod tests {
         ])
         .unwrap();
 
-        assert_eq!(options.output, Some(PathBuf::from("render.png")));
+        assert_eq!(options.outputs, vec![PathBuf::from("render.png")]);
         assert_eq!(
             options.size,
             RenderSize {
@@ -1032,7 +968,7 @@ mod tests {
     #[test]
     fn defaults_to_512x384_and_keeps_viewer_mode() {
         let options = parse([valid_model().into_os_string()]).unwrap();
-        assert_eq!(options.output, None);
+        assert!(options.outputs.is_empty());
         assert_eq!(
             options.size,
             RenderSize {
@@ -1040,7 +976,6 @@ mod tests {
                 height: 384
             }
         );
-        assert_eq!(options.resolution, None);
         assert_eq!(options.view, ViewAngle::default());
         assert_eq!(options.light, None);
         assert_eq!(options.lighting, LightingSettings::from_preset(LightPreset::Studio));
@@ -1100,7 +1035,6 @@ mod tests {
             ("lit", RenderMode::Lit),
             ("albedo", RenderMode::Albedo),
             ("normals", RenderMode::Normals),
-            ("world-y", RenderMode::WorldY),
             ("uv-grid", RenderMode::UvGrid),
             ("UV-GRID", RenderMode::UvGrid),
             ("shadow", RenderMode::Shadow),
@@ -1233,7 +1167,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(iso.view, ViewAngle::ISOMETRIC);
-        assert_eq!(iso.output, None);
+        assert!(iso.outputs.is_empty());
 
         let top = parse([
             OsString::from("--view"),
@@ -1494,19 +1428,38 @@ mod tests {
     }
 
     #[test]
-    fn rejects_duplicate_flags() {
+    fn parses_multiple_outputs_and_rejects_duplicate_size() {
         let model = valid_model().into_os_string();
+        let multi = parse([
+            OsString::from("--output"),
+            OsString::from("one.png"),
+            OsString::from("--output"),
+            OsString::from("two.png"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(
+            multi.outputs,
+            vec![PathBuf::from("one.png"), PathBuf::from("two.png")]
+        );
+        assert_eq!(multi.passes.len(), 1);
+        assert_eq!(
+            multi.passes[0].outputs,
+            vec![PathBuf::from("one.png"), PathBuf::from("two.png")]
+        );
+
         assert!(
             parse([
                 OsString::from("--output"),
                 OsString::from("one.png"),
                 OsString::from("--output"),
-                OsString::from("two.png"),
+                OsString::from("one.png"),
                 model.clone(),
             ])
             .unwrap_err()
             .is_usage()
         );
+
         assert!(
             parse([
                 OsString::from("--output"),
@@ -1604,18 +1557,18 @@ mod tests {
         assert_eq!(
             auto.passes
                 .iter()
-                .map(|p| (p.mode, p.output.clone()))
+                .map(|p| (p.mode, p.outputs.clone()))
                 .collect::<Vec<_>>(),
             vec![
-                (RenderMode::Lit, PathBuf::from("out/render-front-lit.png")),
+                (RenderMode::Lit, vec![PathBuf::from("out/render-front-lit.png")]),
                 (
                     RenderMode::Normals,
-                    PathBuf::from("out/render-front-normals.png")
+                    vec![PathBuf::from("out/render-front-normals.png")]
                 ),
-                (RenderMode::Lit, PathBuf::from("out/render-45,35-lit.png")),
+                (RenderMode::Lit, vec![PathBuf::from("out/render-45,35-lit.png")]),
                 (
                     RenderMode::Normals,
-                    PathBuf::from("out/render-45,35-normals.png")
+                    vec![PathBuf::from("out/render-45,35-normals.png")]
                 ),
             ]
         );
@@ -1627,14 +1580,14 @@ mod tests {
             OsString::from("--view"),
             OsString::from("iso"),
             OsString::from("--mode"),
-            OsString::from("world-y"),
+            OsString::from("normals"),
             model.clone(),
         ])
         .unwrap();
         assert_eq!(templated.passes.len(), 1);
         assert_eq!(
-            templated.passes[0].output,
-            PathBuf::from("renders/iso/world-y.png")
+            templated.passes[0].outputs,
+            vec![PathBuf::from("renders/iso/normals.png")]
         );
 
         // Rejects colliding output paths when placeholders omit a varying axis.
@@ -1670,7 +1623,7 @@ mod tests {
             multi_light
                 .passes
                 .iter()
-                .map(|p| (p.light, p.output.clone()))
+                .map(|p| (p.light, p.outputs.clone()))
                 .collect::<Vec<_>>(),
             vec![
                 (
@@ -1678,14 +1631,14 @@ mod tests {
                         yaw_deg: 0.0,
                         pitch_deg: 0.0
                     }),
-                    PathBuf::from("out/render-front-0,0-lit.png")
+                    vec![PathBuf::from("out/render-front-0,0-lit.png")]
                 ),
                 (
                     Some(LightAngle {
                         yaw_deg: 90.0,
                         pitch_deg: 45.0
                     }),
-                    PathBuf::from("out/render-front-90,45-lit.png")
+                    vec![PathBuf::from("out/render-front-90,45-lit.png")]
                 ),
             ]
         );
@@ -1699,52 +1652,34 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            light_placeholder.passes[0].output,
-            PathBuf::from("renders/front--45,30-lit.png")
+            light_placeholder.passes[0].outputs,
+            vec![PathBuf::from("renders/front--45,30-lit.png")]
         );
     }
 
     #[test]
-    fn parses_resolution_with_ortho_and_rejects_conflicts() {
+    fn parses_comma_separated_preset_views_with_placeholder_output() {
         let model = valid_model().into_os_string();
-        let ok = parse([
+        let parsed = parse([
+            OsString::from("--view"),
+            OsString::from("back,front,right"),
             OsString::from("--output"),
-            OsString::from("out.png"),
-            OsString::from("--ortho"),
-            OsString::from("--resolution"),
-            OsString::from("512"),
-            model.clone(),
+            OsString::from("armor_{view}.png"),
+            model,
         ])
         .unwrap();
-        assert_eq!(ok.resolution, Some(512));
-
-        // Requires --ortho
-        assert!(
-            parse([
-                OsString::from("--output"),
-                OsString::from("out.png"),
-                OsString::from("--resolution"),
-                OsString::from("512"),
-                model.clone(),
-            ])
-            .unwrap_err()
-            .is_usage()
-        );
-
-        // Conflicts with --size
-        assert!(
-            parse([
-                OsString::from("--output"),
-                OsString::from("out.png"),
-                OsString::from("--ortho"),
-                OsString::from("--size"),
-                OsString::from("512"),
-                OsString::from("--resolution"),
-                OsString::from("512"),
-                model,
-            ])
-            .unwrap_err()
-            .is_usage()
+        assert_eq!(parsed.passes.len(), 3);
+        assert_eq!(
+            parsed
+                .passes
+                .iter()
+                .map(|pass| pass.outputs.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![PathBuf::from("armor_back.png")],
+                vec![PathBuf::from("armor_front.png")],
+                vec![PathBuf::from("armor_right.png")],
+            ]
         );
     }
 

@@ -33,13 +33,12 @@ pub mod texture_ext;
 pub mod uv_grid;
 
 pub use cli::{
-    JointPose, Ktx2MipmapFilter, Ktx2Options, LightAngle, Msaa, RenderMode, RenderPass,
-    RenderSize, ViewAngle,
+    JointPose, LightAngle, Msaa, RenderMode, RenderPass, RenderSize, ViewAngle,
 };
 pub use model::{LoadOptions, LoadedModel, ModelBounds, load_model};
 pub use render::{
-    CaptureFormat, CapturedImage, HeadlessRenderer, RenderMetadata, RenderOptions, RenderOutput,
-    SaveJob, compose_contact_sheet, content_bounds, fill_transparent_pixels, run_headless,
-    save_pass_output, trim_image,
+    CaptureFormat, CapturedImage, HeadlessRenderer, RenderOptions, RenderOutput, SaveJob,
+    compose_contact_sheet, content_bounds, fill_transparent_pixels, run_headless, save_pass_output,
+    trim_image,
 };
 pub use renderer::{LineVertex, MeshVertex, VulkanRenderer, create_headless_context};

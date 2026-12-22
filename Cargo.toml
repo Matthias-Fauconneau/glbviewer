@@ -8,11 +8,14 @@ edition = '2024'
 description = 'A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models'
 license-file = 'LICENSE'
 
+[features]
+default = []
+ulam = ['dep:ulam']
+
 [dependencies]
 base64 = '*'
 bytemuck = { version = '*', features = ['derive'] }
 clap = { version = '*', features = ['derive'] }
-ctt = { version = '*', default-features = false, features = ['encoder-intel', 'encoder-bc7enc', 'ispc-build-from-source', 'rayon'] }
 fasteval = '*'
 glam = '*'
 gltf = { version = '*', features = ['names', 'utils', 'extras'] }
@@ -22,7 +25,7 @@ basis-universal = '*'
 notify = '*'
 percent-encoding = '*'
 serde_json = '*'
-ulam = { path = '..', default-features = false, features = ['scene'] }
+ulam = { path = '..', default-features = false, features = ['scene'], optional = true }
 vulkano = { git = 'https://github.com/vulkano-rs/vulkano', default-features = false, features = ['macros'] }
 ui = { git = 'https://github.com/Matthias-Fauconneau/ui' }
 vulkano-spirv = { git = 'https://github.com/Matthias-Fauconneau/vulkano-spirv' }

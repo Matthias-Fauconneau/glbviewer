@@ -173,6 +173,7 @@ pub fn load_model(path: &Path, options: &LoadOptions) -> Result<LoadedModel, Str
     load_model_from_bytes(path, &patched, options)
 }
 
+#[cfg(feature = "ulam")]
 fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, String> {
     let placements = ulam::resolve_scene(path, None)
         .map_err(|e| format!("failed to resolve ulam scene {}: {e}", path.display()))?;
@@ -302,6 +303,15 @@ fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, St
     })
 }
 
+#[cfg(not(feature = "ulam"))]
+fn load_ulam_scene(path: &Path, _options: &LoadOptions) -> Result<LoadedModel, String> {
+    Err(format!(
+        "cannot load {}: .ulam scene support requires building glbviewer with `--features ulam`",
+        path.display()
+    ))
+}
+
+#[cfg(feature = "ulam")]
 fn extract_joint_defs_from_glb(patched: &[u8]) -> Vec<ulam::surface::JointDef> {
     let Ok(gltf) = gltf::Gltf::from_slice(patched) else {
         return Vec::new();
@@ -1425,6 +1435,7 @@ mod tests {
         assert!(!parsed.contains_key(&1));
     }
 
+    #[cfg(feature = "ulam")]
     #[test]
     fn frog_pond_runtime_matches_merged_geometry() {
         let scene_path = Path::new("../examples/frog_pond.ulam");

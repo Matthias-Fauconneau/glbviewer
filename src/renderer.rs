@@ -569,7 +569,6 @@ impl VulkanRenderer {
             RenderMode::Lit => 0u32,
             RenderMode::Albedo => 1u32,
             RenderMode::Normals => 2u32,
-            RenderMode::WorldY => 3u32,
             RenderMode::UvGrid => 4u32,
             RenderMode::Shadow => 5u32,
             RenderMode::Clay => 6u32,

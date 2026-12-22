@@ -3,7 +3,6 @@
 
 use std::{
     fs::{self, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -16,10 +15,7 @@ use vulkano::{
 
 use crate::{
     camera::{self, OrthographicProjection, PerspectiveProjection, Projection, Transform},
-    cli::{
-        CliOptions, Ktx2MipmapFilter, Ktx2Options, LightAngle, Msaa, RenderMode, RenderSize,
-        ViewAngle,
-    },
+    cli::{CliOptions, LightAngle, Msaa, RenderMode, RenderSize, ViewAngle},
     metadata,
     model::{self, LoadOptions, LoadedModel, ModelBounds},
     renderer::{self, VulkanRenderer},
@@ -56,22 +52,11 @@ impl CapturedImage {
     }
 }
 
-/// Camera geometry metadata written as JSON alongside `--resolution` renders.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RenderMetadata {
-    pub width: u32,
-    pub height: u32,
-    pub base_resolution: u32,
-    pub center_offset_px: [f32; 2],
-}
-
 pub struct SaveJob {
     pub image: CapturedImage,
     pub output: PathBuf,
     pub overwrite: bool,
     pub mode: RenderMode,
-    pub ktx2: Ktx2Options,
-    pub meta: Option<RenderMetadata>,
     pub skip_trim: bool,
 }
 
@@ -79,7 +64,6 @@ pub struct SaveJob {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct RenderOptions {
     pub size: RenderSize,
-    pub resolution: Option<u32>,
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
     pub lighting: crate::lighting::LightingSettings,
@@ -97,7 +81,6 @@ pub struct RenderOptions {
 #[derive(Debug, Clone)]
 pub struct RenderOutput {
     pub image: CapturedImage,
-    pub metadata: Option<RenderMetadata>,
 }
 
 /// Stateful offscreen Vulkan renderer that keeps a model uploaded on the GPU
@@ -195,62 +178,36 @@ impl HeadlessRenderer {
             })
         };
 
-        let (width, height, metadata) = if let Some(base_res) = options.resolution {
-            let fit = camera::compute_ortho_fit(
+        camera::reset_projection_zoom(&mut projection, base_fov);
+        if !points.is_empty() && options.target.is_none() {
+            camera::frame_camera_tight_fit(
+                &bounds,
                 points,
+                &mut transform,
+                &mut projection,
                 options.view.camera_rotation(),
-                base_res,
+                options.size,
                 options.scale,
             );
-            camera::frame_camera_for_ortho_fit(
+        } else {
+            camera::frame_camera_for_rotation(
                 &bounds,
                 &mut transform,
                 &mut projection,
                 options.view.camera_rotation(),
-                &fit,
+                options.size,
+                options.scale,
             );
-            (
-                fit.width,
-                fit.height,
-                Some(RenderMetadata {
-                    width: fit.width,
-                    height: fit.height,
-                    base_resolution: fit.base_resolution,
-                    center_offset_px: fit.center_offset_px,
-                }),
-            )
-        } else {
-            camera::reset_projection_zoom(&mut projection, base_fov);
-            if !points.is_empty() && options.target.is_none() {
-                camera::frame_camera_tight_fit(
-                    &bounds,
-                    points,
-                    &mut transform,
-                    &mut projection,
-                    options.view.camera_rotation(),
-                    options.size,
-                    options.scale,
-                );
-            } else {
-                camera::frame_camera_for_rotation(
-                    &bounds,
-                    &mut transform,
-                    &mut projection,
-                    options.view.camera_rotation(),
-                    options.size,
-                    options.scale,
-                );
-            }
-            camera::apply_target_and_zoom(
-                &bounds,
-                &mut transform,
-                &mut projection,
-                options.target,
-                options.zoom,
-                base_fov,
-            );
-            (options.size.width, options.size.height, None)
-        };
+        }
+        camera::apply_target_and_zoom(
+            &bounds,
+            &mut transform,
+            &mut projection,
+            options.target,
+            options.zoom,
+            base_fov,
+        );
+        let (width, height) = (options.size.width, options.size.height);
 
         let aspect = width as f32 / height.max(1) as f32;
         let view_mat = transform.view_matrix();
@@ -274,7 +231,7 @@ impl HeadlessRenderer {
             &[],
         )?;
 
-        Ok(RenderOutput { image, metadata })
+        Ok(RenderOutput { image })
     }
 }
 
@@ -289,7 +246,7 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
         } else {
             println!("No embedded ulam metadata found in this GLB.");
         }
-        if options.output.is_none() {
+        if options.outputs.is_empty() {
             return Ok(());
         }
     }
@@ -307,7 +264,7 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
                 );
             }
         }
-        if options.output.is_none() {
+        if options.outputs.is_empty() {
             return Ok(());
         }
     }
@@ -318,7 +275,6 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
     for pass in &options.passes {
         let render_opts = RenderOptions {
             size: options.size,
-            resolution: options.resolution,
             view: pass.view,
             light: pass.light,
             lighting: options.lighting,
@@ -331,41 +287,36 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
             zoom: options.zoom,
             msaa: options.msaa,
         };
-        let RenderOutput {
-            image: captured,
-            metadata: current_meta,
-        } = headless.render(&render_opts)?;
+        let RenderOutput { image: captured } = headless.render(&render_opts)?;
 
         if options.sheet {
-            let (mut trimmed, _) = trim_image(&captured, current_meta);
+            let mut trimmed = trim_image(&captured);
             fill_transparent_pixels(&mut trimmed);
             sheet_images.push(trimmed);
         } else {
-            save_pass_output(&SaveJob {
-                image: captured,
-                output: pass.output.clone(),
-                overwrite: options.overwrite,
-                mode: pass.mode,
-                ktx2: options.ktx2.clone(),
-                meta: current_meta,
-                skip_trim: false,
-            })?;
+            for output in &pass.outputs {
+                save_pass_output(&SaveJob {
+                    image: captured.clone(),
+                    output: output.clone(),
+                    overwrite: options.overwrite,
+                    mode: pass.mode,
+                    skip_trim: false,
+                })?;
+            }
         }
     }
 
-    if options.sheet
-        && let Some(out) = &options.output
-    {
+    if options.sheet && !options.outputs.is_empty() {
         let sheet = compose_contact_sheet(&sheet_images);
-        save_pass_output(&SaveJob {
-            image: sheet,
-            output: out.clone(),
-            overwrite: options.overwrite,
-            mode: RenderMode::Lit,
-            ktx2: options.ktx2.clone(),
-            meta: None,
-            skip_trim: true,
-        })?;
+        for output in &options.outputs {
+            save_pass_output(&SaveJob {
+                image: sheet.clone(),
+                output: output.clone(),
+                overwrite: options.overwrite,
+                mode: RenderMode::Lit,
+                skip_trim: true,
+            })?;
+        }
     }
 
     Ok(())
@@ -405,17 +356,13 @@ pub fn content_bounds(image: &CapturedImage) -> Option<(u32, u32, u32, u32)> {
     found.then(|| (min_x, min_y, max_x - min_x + 1, max_y - min_y + 1))
 }
 
-/// Crops `image` to its [`content_bounds`], adjusting any `--resolution`
-/// metadata so it still describes the (smaller) image geometry.
-pub fn trim_image(
-    image: &CapturedImage,
-    meta: Option<RenderMetadata>,
-) -> (CapturedImage, Option<RenderMetadata>) {
+/// Crops `image` to its [`content_bounds`].
+pub fn trim_image(image: &CapturedImage) -> CapturedImage {
     let Some((x, y, width, height)) = content_bounds(image) else {
-        return (image.clone(), meta);
+        return image.clone();
     };
     if x == 0 && y == 0 && width == image.width && height == image.height {
-        return (image.clone(), meta);
+        return image.clone();
     }
     let bytes_per_pixel = image.bytes_per_pixel();
     let data = image.data.as_slice();
@@ -424,20 +371,12 @@ pub fn trim_image(
         let start = ((row * image.width + x) as usize) * bytes_per_pixel;
         cropped_data.extend_from_slice(&data[start..start + (width as usize) * bytes_per_pixel]);
     }
-    let cropped = CapturedImage {
+    CapturedImage {
         width,
         height,
         format: image.format,
         data: cropped_data,
-    };
-    let meta = meta.map(|mut meta| {
-        meta.center_offset_px[0] += x as f32 + width as f32 / 2. - image.width as f32 / 2.;
-        meta.center_offset_px[1] += y as f32 + height as f32 / 2. - image.height as f32 / 2.;
-        meta.width = width;
-        meta.height = height;
-        meta
-    });
-    (cropped, meta)
+    }
 }
 
 const FILL_CANDIDATES: [[f32; 3]; 14] = [
@@ -655,189 +594,18 @@ fn open_output_file(path: &Path, overwrite: bool) -> Result<fs::File, std::io::E
 }
 
 pub fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>> {
-    let is_ktx2 = job
-        .output
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("ktx2"));
-    let (mut image, meta) = if job.skip_trim {
-        (job.image.clone(), job.meta)
+    let mut image = if job.skip_trim {
+        job.image.clone()
     } else {
-        trim_image(&job.image, job.meta)
+        trim_image(&job.image)
     };
     fill_transparent_pixels(&mut image);
-    if is_ktx2 {
-        save_ktx2(&image, &job.output, job.overwrite, job.mode, &job.ktx2)?;
-    } else {
-        save_png(&image, &job.output, job.overwrite, matches!(job.mode, RenderMode::WorldY | RenderMode::Depth))?;
-    }
-    if let Some(meta) = meta {
-        save_metadata(&meta, &job.output.with_extension("json"), job.overwrite)?;
-    }
-    Ok(())
-}
-
-fn save_metadata(
-    meta: &RenderMetadata,
-    path: &Path,
-    overwrite: bool,
-) -> Result<(), Box<dyn std::error::Error>> {
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let json = serde_json::json!({
-        "width": meta.width,
-        "height": meta.height,
-        "base_resolution": meta.base_resolution,
-        "center_offset_px": meta.center_offset_px,
-    });
-    let mut file = open_output_file(path, overwrite)?;
-    serde_json::to_writer_pretty(&mut file, &json)?;
-    Ok(())
-}
-
-fn save_ktx2(
-    image: &CapturedImage,
-    path: &Path,
-    overwrite: bool,
-    mode: RenderMode,
-    ktx2_opts: &Ktx2Options,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let width = image.width;
-    let height = image.height;
-    let (owned_bytes, format, color_space, alpha, stride) =
-        if image.format == CaptureFormat::Rgba16Float {
-            let data = rgba16float_data(image)?;
-            if matches!(mode, RenderMode::WorldY | RenderMode::Depth) {
-                let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 2);
-                for pixel in data.chunks_exact(8) {
-                    let alpha_u16 = f16_bytes_to_u16(&pixel[6..8]);
-                    let luma = if alpha_u16 == 0 {
-                        0
-                    } else {
-                        f16_bytes_to_u16(&pixel[0..2])
-                    };
-                    bytes.extend_from_slice(&luma.to_le_bytes());
-                }
-                (
-                    bytes,
-                    ctt::Format::R16_UNORM,
-                    ctt::ColorSpace::Linear,
-                    ctt::AlphaMode::Opaque,
-                    width * 2,
-                )
-            } else {
-                let mut bytes = Vec::with_capacity((width as usize) * (height as usize) * 8);
-                for chunk in data.chunks_exact(2) {
-                    bytes.extend_from_slice(&f16_bytes_to_u16(chunk).to_le_bytes());
-                }
-                (
-                    bytes,
-                    ctt::Format::R16G16B16A16_UNORM,
-                    ctt::ColorSpace::Linear,
-                    ctt::AlphaMode::Straight,
-                    width * 8,
-                )
-            }
-        } else {
-            let is_srgb = !matches!(
-                mode,
-                RenderMode::Normals | RenderMode::ViewNormals | RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow
-            );
-            (
-                image.data.clone(),
-                if is_srgb {
-                    ctt::Format::R8G8B8A8_SRGB
-                } else {
-                    ctt::Format::R8G8B8A8_UNORM
-                },
-                if is_srgb {
-                    ctt::ColorSpace::Srgb
-                } else {
-                    ctt::ColorSpace::Linear
-                },
-                ctt::AlphaMode::Straight,
-                width * 4,
-            )
-        };
-
-    let format_str = ktx2_opts.format.as_deref().unwrap_or(match mode {
-        RenderMode::Albedo
-        | RenderMode::Lit
-        | RenderMode::UvGrid
-        | RenderMode::Clay
-        | RenderMode::Winding => "intel_bc7",
-        RenderMode::Normals | RenderMode::ViewNormals => "bc5",
-        RenderMode::WorldY | RenderMode::Depth | RenderMode::Shadow => "bc4",
-    });
-    let target_format = {
-        use ctt::FormatExt as _;
-        match ctt::parse_format(format_str)? {
-            ctt::TargetFormat::Compressed { format: f, encoder } => {
-                ctt::TargetFormat::Compressed {
-                    format: f.with_color_space(color_space),
-                    encoder,
-                }
-            }
-            ctt::TargetFormat::Uncompressed(f) => {
-                ctt::TargetFormat::Uncompressed(f.with_color_space(color_space))
-            }
-        }
-    };
-    let container = if ktx2_opts.zstd {
-        ctt::Container::ktx2_zstd(0)
-    } else {
-        ctt::Container::ktx2()
-    };
-    let mipmap_filter = match ktx2_opts.mipmap_filter {
-        Ktx2MipmapFilter::Nearest => ctt::MipmapFilter::Nearest,
-        Ktx2MipmapFilter::Triangle => ctt::MipmapFilter::Triangle,
-        Ktx2MipmapFilter::CatmullRom => ctt::MipmapFilter::CatmullRom,
-        Ktx2MipmapFilter::Gaussian => ctt::MipmapFilter::Gaussian,
-        Ktx2MipmapFilter::Lanczos3 => ctt::MipmapFilter::Lanczos3,
-    };
-
-    let surface = ctt::SurfaceRef {
-        data: &owned_bytes,
-        width,
-        height,
-        depth: 1,
-        stride,
-        slice_stride: 0,
-    };
-    let ctt_image = ctt::ImageRef {
-        surfaces: vec![vec![surface]],
-        kind: ctt::TextureKind::Texture2D,
-        desc: ctt::FormatDesc {
-            format,
-            color_space,
-            alpha,
-        },
-    };
-    let generate_mips = ktx2_opts.mipmap
-        && (ktx2_opts.mipmap_modes.is_empty() || ktx2_opts.mipmap_modes.contains(&mode));
-    let bytes = ctt::convert_and_encode(
-        ctt_image,
-        ctt::ConvertSettings {
-            format: Some(target_format),
-            allow_discarding_alpha: true,
-            mipmap: generate_mips,
-            mipmap_count: generate_mips.then_some(ktx2_opts.mipmap_count).flatten(),
-            mipmap_filter,
-            ..Default::default()
-        },
-        container,
+    save_png(
+        &image,
+        &job.output,
+        job.overwrite,
+        matches!(job.mode, RenderMode::Depth),
     )?;
-
-    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
-    let mut file = open_output_file(path, overwrite)?;
-    if let Err(err) = file.write_all(&bytes) {
-        drop(file);
-        let _ = fs::remove_file(path);
-        return Err(Box::new(err));
-    }
     Ok(())
 }
 
@@ -1051,18 +819,8 @@ mod tests {
             format: CaptureFormat::Rgba8UnormSrgb,
             data,
         };
-        let meta = RenderMetadata {
-            width: 4,
-            height: 4,
-            base_resolution: 4,
-            center_offset_px: [0.0, 0.0],
-        };
-        let (cropped, meta) = trim_image(&image, Some(meta));
+        let cropped = trim_image(&image);
         assert_eq!((cropped.width, cropped.height), (1, 1));
-        let meta = meta.unwrap();
-        assert_eq!((meta.width, meta.height), (1, 1));
-        assert!((meta.center_offset_px[0] - 0.5).abs() < 1e-5);
-        assert!((meta.center_offset_px[1] - (-0.5)).abs() < 1e-5);
     }
 
     #[test]
@@ -1077,7 +835,7 @@ mod tests {
             format: CaptureFormat::Rgba16Float,
             data,
         };
-        let (cropped, _) = trim_image(&image, None);
+        let cropped = trim_image(&image);
         assert_eq!((cropped.width, cropped.height), (1, 1));
     }
 
