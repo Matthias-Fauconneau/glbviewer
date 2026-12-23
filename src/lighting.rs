@@ -1,6 +1,6 @@
 //! A single shadow-casting "sun" plus a little ambient fill.
 
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Quat, Vec3};
 
 use crate::{
     camera::Transform,
@@ -32,10 +32,13 @@ impl LightingSettings {
     pub fn from_preset(preset: LightPreset) -> Self {
         match preset {
             LightPreset::Studio => Self {
-                key_intensity: 10.0,
-                ambient_intensity: 0.20,
+                key_intensity: 7.5,
+                ambient_intensity: 0.28,
                 exposure: 1.0,
-                default_light_angle: None,
+                default_light_angle: Some(LightAngle {
+                    yaw_deg: 35.0,
+                    pitch_deg: 45.0,
+                }),
             },
             LightPreset::Outdoor => Self {
                 key_intensity: 14.0,
@@ -81,11 +84,30 @@ impl LightingSettings {
 /// Returns the world-space sun [`Transform`] for `light`, or the default angled
 /// overhead sun when `None`.
 pub fn sun_transform(light: Option<LightAngle>) -> Transform {
-    if let Some(light) = light {
-        Transform::from_rotation(light.rotation())
+    sun_transform_for_camera(light, Quat::IDENTITY, true)
+}
+
+/// Returns the sun [`Transform`] for `light`, rotated by `camera_rotation` when
+/// `world_light` is `false` (view-relative by default), or in world/scene space
+/// when `world_light` is `true`.
+pub fn sun_transform_for_camera(
+    light: Option<LightAngle>,
+    camera_rotation: Quat,
+    world_light: bool,
+) -> Transform {
+    let local_rotation = if let Some(light) = light {
+        light.rotation()
     } else {
-        Transform::from_xyz(2.0, 4.0, 3.0).looking_at(Vec3::ZERO, Vec3::Y)
-    }
+        Transform::from_xyz(2.0, 4.0, 3.0)
+            .looking_at(Vec3::ZERO, Vec3::Y)
+            .rotation
+    };
+    let rotation = if world_light {
+        local_rotation
+    } else {
+        camera_rotation * local_rotation
+    };
+    Transform::from_rotation(rotation)
 }
 
 /// Returns the normalized direction the directional sun shines *toward* in world space.
@@ -93,10 +115,33 @@ pub fn sun_direction(light: Option<LightAngle>) -> Vec3 {
     sun_transform(light).forward().normalize_or_zero()
 }
 
+/// Returns the normalized direction the directional sun shines *toward* in world space,
+/// respecting view-relative vs world-space lighting.
+pub fn sun_direction_for_camera(
+    light: Option<LightAngle>,
+    camera_rotation: Quat,
+    world_light: bool,
+) -> Vec3 {
+    sun_transform_for_camera(light, camera_rotation, world_light)
+        .forward()
+        .normalize_or_zero()
+}
+
 /// Returns a tight orthographic light-space view-projection matrix covering `bounds`
 /// in Vulkan `[0, 1]` depth / Y-down clip space.
 pub fn sun_view_proj(light: Option<LightAngle>, bounds: &ModelBounds) -> Mat4 {
-    let tf = sun_transform(light);
+    sun_view_proj_for_camera(light, Quat::IDENTITY, true, bounds)
+}
+
+/// Returns a tight orthographic light-space view-projection matrix covering `bounds`
+/// in Vulkan `[0, 1]` depth / Y-down clip space, respecting view-relative vs world-space lighting.
+pub fn sun_view_proj_for_camera(
+    light: Option<LightAngle>,
+    camera_rotation: Quat,
+    world_light: bool,
+    bounds: &ModelBounds,
+) -> Mat4 {
+    let tf = sun_transform_for_camera(light, camera_rotation, world_light);
     let r = (bounds.radius * 1.1).max(0.1);
     let light_pos = bounds.center - tf.forward() * (r * 2.0);
     let light_tf = Transform::from_translation(light_pos).with_rotation(tf.rotation);
@@ -130,12 +175,35 @@ mod tests {
     }
 
     #[test]
+    fn view_relative_light_follows_camera_rotation() {
+        let light = LightAngle {
+            yaw_deg: 0.0,
+            pitch_deg: 0.0,
+        };
+        let right_camera = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+
+        // View-relative (world_light = false): front light (0,0) shines from camera (+X) toward -X.
+        let view_relative = sun_direction_for_camera(Some(light), right_camera, false);
+        assert!(view_relative.abs_diff_eq(Vec3::NEG_X, 1e-5));
+
+        // World-space (world_light = true): front light (0,0) still shines from +Z toward -Z.
+        let world_space = sun_direction_for_camera(Some(light), right_camera, true);
+        assert!(world_space.abs_diff_eq(Vec3::NEG_Z, 1e-5));
+    }
+
+    #[test]
     fn lighting_presets_and_overrides_behave_as_expected() {
         let studio = LightingSettings::from_preset(LightPreset::Studio);
-        assert_eq!(studio.key_intensity, 10.0);
-        assert_eq!(studio.ambient_intensity, 0.20);
+        assert_eq!(studio.key_intensity, 7.5);
+        assert_eq!(studio.ambient_intensity, 0.28);
         assert_eq!(studio.exposure, 1.0);
-        assert_eq!(studio.default_light_angle, None);
+        assert_eq!(
+            studio.default_light_angle,
+            Some(LightAngle {
+                yaw_deg: 35.0,
+                pitch_deg: 45.0,
+            })
+        );
 
         let outdoor = LightingSettings::from_preset(LightPreset::Outdoor);
         assert!(outdoor.key_intensity > studio.key_intensity);

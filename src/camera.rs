@@ -354,6 +354,156 @@ pub fn frame_camera_for_rotation(
     }
 }
 
+/// Shared framing scale computed across multiple camera views so every view
+/// renders the model at the same scale without clipping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SharedViewScale {
+    Orthographic { pixels_per_unit: f32 },
+    Perspective { distance: f32 },
+}
+
+/// Computes the tightest shared scale across `rotations` when more than one
+/// view is provided. Returns `None` for single-view or degenerate inputs.
+pub fn compute_shared_view_scale(
+    points: &[Vec3],
+    rotations: &[Quat],
+    size: RenderSize,
+    orthographic: bool,
+    fov_radians: f32,
+) -> Option<SharedViewScale> {
+    if rotations.len() <= 1 || points.is_empty() || size.width == 0 || size.height == 0 {
+        return None;
+    }
+    if !orthographic && !(fov_radians > 0. && fov_radians < std::f32::consts::PI) {
+        return None;
+    }
+
+    let inset_width = size.width.saturating_sub(2).max(1) as f32;
+    let inset_height = size.height.saturating_sub(2).max(1) as f32;
+    let aspect = size.width as f32 / size.height as f32;
+
+    if orthographic {
+        let mut minimum_pixels_per_unit = f32::INFINITY;
+        for &rotation in rotations {
+            let (_, minimum, maximum) = projected_point_bounds(points, rotation)?;
+            let fit = maximum - minimum;
+            if !(fit.length() > 1e-6) {
+                return None;
+            }
+            let pixels_per_unit_x = if fit.x > 1e-6 {
+                inset_width / fit.x
+            } else {
+                f32::INFINITY
+            };
+            let pixels_per_unit_y = if fit.y > 1e-6 {
+                inset_height / fit.y
+            } else {
+                f32::INFINITY
+            };
+            let pixels_per_unit = pixels_per_unit_x.min(pixels_per_unit_y);
+            if !pixels_per_unit.is_finite() || pixels_per_unit <= 0. {
+                return None;
+            }
+            minimum_pixels_per_unit = minimum_pixels_per_unit.min(pixels_per_unit);
+        }
+        minimum_pixels_per_unit
+            .is_finite()
+            .then_some(SharedViewScale::Orthographic {
+                pixels_per_unit: minimum_pixels_per_unit,
+            })
+    } else {
+        let mut maximum_distance = 0.0f32;
+        for &rotation in rotations {
+            let (_, _, distance, _) =
+                compute_perspective_tight_fit_camera(points, rotation, size, aspect, fov_radians)?;
+            maximum_distance = maximum_distance.max(distance);
+        }
+        (maximum_distance.is_finite() && maximum_distance > 0.).then_some(
+            SharedViewScale::Perspective {
+                distance: maximum_distance,
+            },
+        )
+    }
+}
+
+fn projected_point_bounds(points: &[Vec3], rotation: Quat) -> Option<(Quat, Vec3, Vec3)> {
+    let inverse_rotation = rotation.inverse();
+    let mut minimum = Vec3::splat(f32::INFINITY);
+    let mut maximum = Vec3::splat(f32::NEG_INFINITY);
+    for &point in points {
+        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
+            continue;
+        }
+        let view_point = inverse_rotation * point;
+        minimum = minimum.min(view_point);
+        maximum = maximum.max(view_point);
+    }
+    let finite = |value: Vec3| value.x.is_finite() && value.y.is_finite() && value.z.is_finite();
+    (finite(minimum) && finite(maximum)).then_some((inverse_rotation, minimum, maximum))
+}
+
+fn compute_perspective_tight_fit_camera(
+    points: &[Vec3],
+    rotation: Quat,
+    size: RenderSize,
+    aspect: f32,
+    fov_radians: f32,
+) -> Option<(Vec3, f32, f32, f32)> {
+    let (inverse_rotation, minimum, maximum) = projected_point_bounds(points, rotation)?;
+    let fit = maximum - minimum;
+    let diagonal = fit.length();
+    if !(diagonal > 1e-6) {
+        return None;
+    }
+
+    let inset_width = size.width.saturating_sub(2).max(1) as f32;
+    let inset_height = size.height.saturating_sub(2).max(1) as f32;
+    let center = 0.5 * (minimum + maximum);
+    let tan_vertical = (fov_radians / 2.).tan();
+    let tan_horizontal = tan_vertical * aspect;
+    let limit_x = inset_width / size.width as f32;
+    let limit_y = inset_height / size.height as f32;
+    let mut target = center;
+    let mut fit_result = None;
+    for _ in 0..8 {
+        let result = perspective_tight_fit(
+            points,
+            inverse_rotation,
+            target,
+            tan_horizontal,
+            tan_vertical,
+            limit_x,
+            limit_y,
+        )?;
+        fit_result = Some(result);
+        let (distance, _, ndc_min, ndc_max) = result;
+        let offset = 0.5 * (ndc_min + ndc_max);
+        let shift = Vec2::new(
+            offset.x * distance * tan_horizontal,
+            offset.y * distance * tan_vertical,
+        );
+        if shift.length() <= diagonal * 1e-4 {
+            break;
+        }
+        target.x += shift.x;
+        target.y += shift.y;
+    }
+    fit_result?;
+    let (mut distance, max_rz, _, _) = perspective_tight_fit(
+        points,
+        inverse_rotation,
+        target,
+        tan_horizontal,
+        tan_vertical,
+        limit_x,
+        limit_y,
+    )?;
+    if distance - max_rz <= diagonal * 0.01 {
+        distance = max_rz + diagonal * 0.01;
+    }
+    Some((target, diagonal, distance, max_rz))
+}
+
 pub fn frame_camera_tight_fit(
     bounds: &ModelBounds,
     points: &[Vec3],
@@ -362,6 +512,28 @@ pub fn frame_camera_tight_fit(
     rotation: Quat,
     size: RenderSize,
     scale: Option<f32>,
+) -> bool {
+    frame_camera_tight_fit_with_shared_scale(
+        bounds,
+        points,
+        transform,
+        projection,
+        rotation,
+        size,
+        scale,
+        None,
+    )
+}
+
+pub fn frame_camera_tight_fit_with_shared_scale(
+    bounds: &ModelBounds,
+    points: &[Vec3],
+    transform: &mut Transform,
+    projection: &mut Projection,
+    rotation: Quat,
+    size: RenderSize,
+    scale: Option<f32>,
+    shared_view_scale: Option<SharedViewScale>,
 ) -> bool {
     if scale.is_some() || points.is_empty() || size.width == 0 || size.height == 0 {
         frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
@@ -374,22 +546,10 @@ pub fn frame_camera_tight_fit(
         return false;
     }
 
-    let inv_rot = rotation.inverse();
-    let mut min = Vec3::splat(f32::INFINITY);
-    let mut max = Vec3::splat(f32::NEG_INFINITY);
-    for &point in points {
-        if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
-            continue;
-        }
-        let v = inv_rot * point;
-        min = min.min(v);
-        max = max.max(v);
-    }
-    let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
-    if !finite(min) || !finite(max) {
+    let Some((inv_rot, min, max)) = projected_point_bounds(points, rotation) else {
         frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
         return false;
-    }
+    };
     let fit = max - min;
     let diagonal = fit.length();
     if !(diagonal > 1e-6) {
@@ -404,9 +564,18 @@ pub fn frame_camera_tight_fit(
 
     match projection {
         Projection::Orthographic(orthographic) => {
-            let ppu_x = if fit.x > 1e-6 { inset_w / fit.x } else { f32::INFINITY };
-            let ppu_y = if fit.y > 1e-6 { inset_h / fit.y } else { f32::INFINITY };
-            let ppu = ppu_x.min(ppu_y);
+            let ppu = match shared_view_scale {
+                Some(SharedViewScale::Orthographic { pixels_per_unit })
+                    if pixels_per_unit.is_finite() && pixels_per_unit > 0. =>
+                {
+                    pixels_per_unit
+                }
+                _ => {
+                    let ppu_x = if fit.x > 1e-6 { inset_w / fit.x } else { f32::INFINITY };
+                    let ppu_y = if fit.y > 1e-6 { inset_h / fit.y } else { f32::INFINITY };
+                    ppu_x.min(ppu_y)
+                }
+            };
             if !ppu.is_finite() || ppu <= 0. {
                 frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
                 return false;
@@ -425,43 +594,20 @@ pub fn frame_camera_tight_fit(
             orthographic.far = (distance + bounds.radius * 2.).max(1000.);
         }
         Projection::Perspective(perspective) => {
-            let tan_v = (perspective.fov / 2.).tan();
-            let tan_h = tan_v * aspect;
-            let limit_x = inset_w / size.width as f32;
-            let limit_y = inset_h / size.height as f32;
-            let mut target = center;
-            let mut fit_result = None;
-            for _ in 0..8 {
-                let Some(result) =
-                    perspective_tight_fit(points, inv_rot, target, tan_h, tan_v, limit_x, limit_y)
-                else {
-                    frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
-                    return false;
-                };
-                fit_result = Some(result);
-                let (distance, _, ndc_min, ndc_max) = result;
-                let offset = 0.5 * (ndc_min + ndc_max);
-                let shift = Vec2::new(offset.x * distance * tan_h, offset.y * distance * tan_v);
-                if shift.length() <= diagonal * 1e-4 {
-                    break;
-                }
-                target.x += shift.x;
-                target.y += shift.y;
-            }
-            if fit_result.is_none() {
-                frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
-                return false;
-            }
-            let Some(result) =
-                perspective_tight_fit(points, inv_rot, target, tan_h, tan_v, limit_x, limit_y)
+            let Some((target, diagonal, view_distance, max_rz)) =
+                compute_perspective_tight_fit_camera(points, rotation, size, aspect, perspective.fov)
             else {
                 frame_camera_for_rotation(bounds, transform, projection, rotation, size, scale);
                 return false;
             };
-            let (mut distance, max_rz, _, _) = result;
-            if distance - max_rz <= diagonal * 0.01 {
-                distance = max_rz + diagonal * 0.01;
-            }
+            let distance = match shared_view_scale {
+                Some(SharedViewScale::Perspective { distance: shared_distance })
+                    if shared_distance.is_finite() && shared_distance > 0. =>
+                {
+                    view_distance.max(shared_distance)
+                }
+                _ => view_distance,
+            };
             *transform = Transform::from_translation(
                 rotation * target + rotation * Vec3::new(0., 0., distance),
             )
@@ -803,5 +949,137 @@ mod tests {
             RenderSize::default(),
             Some(0.25)
         ));
+    }
+
+    #[test]
+    fn shared_view_scale_uses_minimum_ortho_ppu_across_views() {
+        let points = box_points(Vec3::new(-4., -1., -1.), Vec3::new(4., 1., 1.));
+        let bounds = ModelBounds {
+            center: Vec3::ZERO,
+            radius: 4.5,
+        };
+        let size = RenderSize {
+            width: 400,
+            height: 400,
+        };
+        let front = Quat::IDENTITY;
+        let right = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+
+        let shared = compute_shared_view_scale(&points, &[front, right], size, true, FOV)
+            .expect("should compute shared ortho scale");
+
+        let mut front_transform = Transform::default();
+        let mut front_projection = Projection::Orthographic(OrthographicProjection::default());
+        frame_camera_tight_fit_with_shared_scale(
+            &bounds,
+            &points,
+            &mut front_transform,
+            &mut front_projection,
+            front,
+            size,
+            None,
+            Some(shared),
+        );
+
+        let mut right_transform = Transform::default();
+        let mut right_projection = Projection::Orthographic(OrthographicProjection::default());
+        frame_camera_tight_fit_with_shared_scale(
+            &bounds,
+            &points,
+            &mut right_transform,
+            &mut right_projection,
+            right,
+            size,
+            None,
+            Some(shared),
+        );
+
+        let (front_width, front_height) = match front_projection {
+            Projection::Orthographic(orthographic) => match orthographic.scaling_mode {
+                ScalingMode::Fixed { width, height } => (width, height),
+                other => panic!("expected Fixed, got {other:?}"),
+            },
+            _ => panic!("expected orthographic"),
+        };
+        let (right_width, right_height) = match right_projection {
+            Projection::Orthographic(orthographic) => match orthographic.scaling_mode {
+                ScalingMode::Fixed { width, height } => (width, height),
+                other => panic!("expected Fixed, got {other:?}"),
+            },
+            _ => panic!("expected orthographic"),
+        };
+        assert!((front_width - right_width).abs() < 1e-4);
+        assert!((front_height - right_height).abs() < 1e-4);
+        assert!(front_width >= 8.0, "expected front_width >= 8.0, got {front_width}");
+    }
+
+    #[test]
+    fn shared_view_scale_uses_maximum_perspective_distance_across_views() {
+        let points = box_points(Vec3::new(-4., -1., -1.), Vec3::new(4., 1., 1.));
+        let bounds = ModelBounds {
+            center: Vec3::ZERO,
+            radius: 4.5,
+        };
+        let size = RenderSize {
+            width: 400,
+            height: 400,
+        };
+        let front = Quat::IDENTITY;
+        let right = Quat::from_rotation_y(std::f32::consts::FRAC_PI_2);
+
+        let shared = compute_shared_view_scale(&points, &[front, right], size, false, FOV)
+            .expect("should compute shared perspective scale");
+
+        let mut front_transform = Transform::default();
+        let mut front_projection = Projection::Perspective(PerspectiveProjection {
+            fov: FOV,
+            ..Default::default()
+        });
+        frame_camera_tight_fit_with_shared_scale(
+            &bounds,
+            &points,
+            &mut front_transform,
+            &mut front_projection,
+            front,
+            size,
+            None,
+            Some(shared),
+        );
+
+        let mut right_transform = Transform::default();
+        let mut right_projection = Projection::Perspective(PerspectiveProjection {
+            fov: FOV,
+            ..Default::default()
+        });
+        frame_camera_tight_fit_with_shared_scale(
+            &bounds,
+            &points,
+            &mut right_transform,
+            &mut right_projection,
+            right,
+            size,
+            None,
+            Some(shared),
+        );
+
+        let front_distance = front_transform.translation.z;
+        let right_distance = right_transform.translation.x;
+        assert!(
+            (front_distance - right_distance).abs() < 1e-4,
+            "expected equal camera distances, got front={front_distance}, right={right_distance}"
+        );
+    }
+
+    #[test]
+    fn shared_view_scale_is_none_for_single_view() {
+        let points = box_points(Vec3::new(-1., -1., -1.), Vec3::new(1., 1., 1.));
+        let size = RenderSize {
+            width: 400,
+            height: 400,
+        };
+        assert_eq!(
+            compute_shared_view_scale(&points, &[Quat::IDENTITY], size, true, FOV),
+            None
+        );
     }
 }

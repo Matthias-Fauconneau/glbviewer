@@ -306,6 +306,7 @@ mod tests {
             size: RenderSize::default(),
             view: ViewAngle::default(),
             light: None,
+            world_light: false,
             lighting: glbviewer::lighting::LightingSettings::default(),
             view_control: ViewControl::default(),
             mode: RenderMode::default(),

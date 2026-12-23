@@ -358,7 +358,25 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let direct = ((diffuse + specular) * base_weight + sheen_direct) * sun_radiance * n_dot_l * shadow
         + scatter * sun_radiance;
 
-    let ambient = vec3<f32>(u.light_dir_and_ambient.w) * albedo * ao;
+    // Low-intensity procedural studio dome (hemisphere diffuse + soft opposite fill +
+    // gentle Fresnel specular reflection) so inspection views read form and roughness
+    // on the shadow side without requiring an external HDRI.
+    let ambient_intensity = u.light_dir_and_ambient.w;
+    let hemi_factor = n.y * 0.5 + 0.5;
+    let hemi_color = mix(vec3<f32>(0.58, 0.60, 0.66), vec3<f32>(1.18, 1.16, 1.12), hemi_factor);
+    let fill_dir = normalize(vec3<f32>(-light_dir.x, 0.25, -light_dir.z) + vec3<f32>(0.0, 0.0, 1e-4));
+    let fill_diffuse = max(dot(n, fill_dir), 0.0) * 0.35;
+    let ambient_diffuse = (hemi_color + vec3<f32>(fill_diffuse)) * kd * albedo * ao;
+
+    let refl_dir = reflect(-view_dir, n);
+    let sky_refl = mix(vec3<f32>(0.32, 0.34, 0.38), vec3<f32>(1.10, 1.08, 1.04), refl_dir.y * 0.5 + 0.5);
+    let softbox = pow(max(dot(refl_dir, normalize(view_dir + vec3<f32>(0.0, 0.85, 0.25))), 0.0), mix(18.0, 2.0, roughness));
+    let env_radiance = sky_refl + vec3<f32>(softbox * (1.0 - roughness) * 0.9);
+    let fresnel_env = fresnel_schlick(n_dot_v, f0);
+    let env_rough_atten = 1.0 - roughness * 0.55;
+    let ambient_spec = env_radiance * fresnel_env * env_rough_atten * ao;
+
+    let ambient = (ambient_diffuse + ambient_spec) * ambient_intensity;
     var color = ambient + direct + emissive;
     if (u.flags.w != 0u) {
         color = mix(color, vec3<f32>(1.0, 0.75, 0.2), 0.22);

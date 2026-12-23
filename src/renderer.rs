@@ -499,7 +499,9 @@ impl VulkanRenderer {
         view_proj: Mat4,
         view: Mat4,
         camera_pos: Vec3,
+        camera_rotation: glam::Quat,
         light: Option<LightAngle>,
+        world_light: bool,
         lighting_settings: lighting::LightingSettings,
         world_y_scale: f32,
         selected_parts: &[usize],
@@ -511,8 +513,10 @@ impl VulkanRenderer {
             radius: 1.0,
         });
         let effective_light = light.or(lighting_settings.default_light_angle);
-        let light_vp = lighting::sun_view_proj(effective_light, &bounds);
-        let light_dir = -lighting::sun_direction(effective_light);
+        let light_vp =
+            lighting::sun_view_proj_for_camera(effective_light, camera_rotation, world_light, &bounds);
+        let light_dir =
+            -lighting::sun_direction_for_camera(effective_light, camera_rotation, world_light);
 
         // 1. Directional shadow map pass.
         if matches!(mode, RenderMode::Lit | RenderMode::Shadow | RenderMode::UvGrid | RenderMode::Clay) {
@@ -972,7 +976,9 @@ impl VulkanRenderer {
         view_proj: Mat4,
         view: Mat4,
         camera_pos: Vec3,
+        camera_rotation: glam::Quat,
         light: Option<LightAngle>,
+        world_light: bool,
         lighting_settings: lighting::LightingSettings,
         world_y_scale: f32,
         selected_parts: &[usize],
@@ -1035,7 +1041,9 @@ impl VulkanRenderer {
             view_proj,
             view,
             camera_pos,
+            camera_rotation,
             light,
+            world_light,
             lighting_settings,
             world_y_scale,
             selected_parts,

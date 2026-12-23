@@ -77,9 +77,9 @@ impl ViewAngle {
     }
 }
 
-/// Directional light orientation in scene space, expressed as yaw and pitch
-/// angles in degrees pointing toward the light source (matching [`ViewAngle`]
-/// conventions).
+/// Directional light orientation, expressed as yaw and pitch angles in degrees
+/// pointing toward the light source (matching [`ViewAngle`] conventions).
+/// Relative to the active camera view by default, or scene space with `--world-light`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LightAngle {
     /// Horizontal angle in degrees (`0` = front/+Z, `90` = right/+X, `-90` = left/-X, `180` = back/-Z).
@@ -195,6 +195,7 @@ pub struct CliOptions {
     pub size: RenderSize,
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
+    pub world_light: bool,
     pub lighting: LightingSettings,
     pub view_control: ViewControl,
     pub mode: RenderMode,
@@ -298,9 +299,13 @@ struct CliArgs {
     #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_specs)]
     view: Vec<Vec<ViewSpec>>,
 
-    /// Directional sun angle (repeatable with --output) as <YAW,PITCH> in degrees in scene space [default: angled overhead from (2, 4, 3)].
+    /// Directional light angle (repeatable with --output) as <YAW,PITCH> in degrees, relative to the camera view by default (use --world-light for scene space) [default: studio 3/4 key light].
     #[arg(long = "light", value_name = "YAW,PITCH", allow_hyphen_values = true, value_parser = parse_light)]
     light: Vec<LightAngle>,
+
+    /// Interpret --light (and default preset light angles) in world/scene space instead of view-relative.
+    #[arg(long = "world-light")]
+    world_light: bool,
 
     /// Lighting rig preset controlling default key intensity, ambient fill, and light angle.
     #[arg(long = "light-preset", value_enum, ignore_case = true, default_value_t = LightPreset::Studio)]
@@ -452,6 +457,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         size: parsed.size.unwrap_or_default(),
         view: views[0].angle,
         light: lights[0].angle,
+        world_light: parsed.world_light,
         lighting,
         view_control: parsed.view_control,
         mode: modes[0],
@@ -978,6 +984,7 @@ mod tests {
         );
         assert_eq!(options.view, ViewAngle::default());
         assert_eq!(options.light, None);
+        assert!(!options.world_light);
         assert_eq!(options.lighting, LightingSettings::from_preset(LightPreset::Studio));
         assert_eq!(options.view_control, ViewControl::Turntable);
         assert_eq!(options.mode, RenderMode::Lit);
@@ -1289,6 +1296,16 @@ mod tests {
                 pitch_deg: 30.5
             })
         );
+        assert!(!custom.world_light);
+
+        let world = parse([
+            model.clone(),
+            OsString::from("--light"),
+            OsString::from("-45,30"),
+            OsString::from("--world-light"),
+        ])
+        .unwrap();
+        assert!(world.world_light);
 
         for bad in ["", "45", "45,NaN", "inf,10", "1,2,3", "top"] {
             assert!(

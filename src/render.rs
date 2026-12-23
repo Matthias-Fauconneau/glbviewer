@@ -66,6 +66,7 @@ pub struct RenderOptions {
     pub size: RenderSize,
     pub view: ViewAngle,
     pub light: Option<LightAngle>,
+    pub world_light: bool,
     pub lighting: crate::lighting::LightingSettings,
     pub mode: RenderMode,
     pub wireframe: bool,
@@ -75,6 +76,7 @@ pub struct RenderOptions {
     pub target: Option<Vec3>,
     pub zoom: Option<f32>,
     pub msaa: Option<Msaa>,
+    pub shared_view_scale: Option<camera::SharedViewScale>,
 }
 
 /// Result of a single [`HeadlessRenderer::render`] call.
@@ -180,7 +182,7 @@ impl HeadlessRenderer {
 
         camera::reset_projection_zoom(&mut projection, base_fov);
         if !points.is_empty() && options.target.is_none() {
-            camera::frame_camera_tight_fit(
+            camera::frame_camera_tight_fit_with_shared_scale(
                 &bounds,
                 points,
                 &mut transform,
@@ -188,6 +190,7 @@ impl HeadlessRenderer {
                 options.view.camera_rotation(),
                 options.size,
                 options.scale,
+                options.shared_view_scale,
             );
         } else {
             camera::frame_camera_for_rotation(
@@ -223,7 +226,9 @@ impl HeadlessRenderer {
             view_proj,
             view_mat,
             transform.translation,
+            transform.rotation,
             options.light,
+            options.world_light,
             options.lighting,
             world_y_scale,
             &selected_parts,
@@ -271,12 +276,33 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
 
     let mut headless = HeadlessRenderer::from_loaded(loaded)?;
 
+    let shared_view_scale = if options.scale.is_none() && options.target.is_none() {
+        let mut rotations = Vec::new();
+        for pass in &options.passes {
+            let rotation = pass.view.camera_rotation();
+            if !rotations.iter().any(|existing: &glam::Quat| existing.abs_diff_eq(rotation, 1e-5)) {
+                rotations.push(rotation);
+            }
+        }
+        let base_fov = camera::base_fov_from_deg(options.fov);
+        camera::compute_shared_view_scale(
+            &headless.model().points.0,
+            &rotations,
+            options.size,
+            options.ortho,
+            base_fov,
+        )
+    } else {
+        None
+    };
+
     let mut sheet_images: Vec<CapturedImage> = Vec::new();
     for pass in &options.passes {
         let render_opts = RenderOptions {
             size: options.size,
             view: pass.view,
             light: pass.light,
+            world_light: options.world_light,
             lighting: options.lighting,
             mode: pass.mode,
             wireframe: options.wireframe,
@@ -286,6 +312,7 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
             target: options.target,
             zoom: options.zoom,
             msaa: options.msaa,
+            shared_view_scale,
         };
         let RenderOutput { image: captured } = headless.render(&render_opts)?;
 
