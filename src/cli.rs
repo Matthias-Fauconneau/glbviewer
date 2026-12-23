@@ -171,6 +171,7 @@ pub struct RenderPass {
 struct ViewSpec {
     name: String,
     angle: ViewAngle,
+    is_preset: bool,
 }
 
 /// Resolved `--light` value with both its optional angle and canonical label.
@@ -341,13 +342,32 @@ struct CliArgs {
     #[arg(long, requires = "outputs")]
     sheet: bool,
 
-    /// Use an orthographic projection instead of perspective.
+    /// Use an orthographic projection instead of perspective (default for named view presets: front, back, left, right, top, bottom, iso).
     #[arg(long)]
     ortho: bool,
 
-    /// Vertical field of view in degrees for perspective projection (0 < deg < 180; supports math expressions).
-    #[arg(long, value_name = "DEGREES", conflicts_with = "ortho", value_parser = parse_fov)]
+    /// Vertical field of view in degrees for perspective projection (0 < deg < 180; supports math expressions) [default: 45].
+    #[arg(
+        long,
+        value_name = "DEGREES",
+        num_args = 0..=1,
+        default_missing_value = "45",
+        conflicts_with = "ortho",
+        value_parser = parse_fov
+    )]
     fov: Option<f32>,
+
+    /// Use a perspective projection (overrides orthographic default on named view presets).
+    #[arg(long, conflicts_with = "ortho")]
+    perspective: bool,
+
+    /// Render headlessly without opening a window (requires --output).
+    #[arg(long, requires = "outputs")]
+    headless: bool,
+
+    /// Accepted for compatibility (saved renders always use a transparent background).
+    #[arg(long)]
+    transparent: bool,
 
     /// Explicit view scale (accepts math expressions like 1/6); disables auto-fit.
     #[arg(long, allow_hyphen_values = true, value_parser = parse_scale)]
@@ -403,14 +423,19 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let parsed = CliArgs::try_parse_from(std::iter::once(OsString::from("glbviewer")).chain(args))
         .map_err(CliError::Clap)?;
 
-    let views: Vec<ViewSpec> = if parsed.view.is_empty() {
+    let has_explicit_view = !parsed.view.is_empty();
+    let views: Vec<ViewSpec> = if !has_explicit_view {
         vec![ViewSpec {
             name: "front".to_string(),
             angle: ViewAngle::default(),
+            is_preset: true,
         }]
     } else {
         parsed.view.into_iter().flatten().collect()
     };
+    let force_perspective = parsed.perspective || parsed.fov.is_some();
+    let all_preset_views = has_explicit_view && views.iter().all(|v| v.is_preset);
+    let ortho = parsed.ortho || (all_preset_views && !force_perspective);
     let lights = if parsed.light.is_empty() {
         vec![LightSpec {
             name: "default".to_string(),
@@ -465,7 +490,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         mode: modes[0],
         wireframe: parsed.wireframe,
         sheet: parsed.sheet,
-        ortho: parsed.ortho,
+        ortho,
         fov: parsed.fov,
         scale: parsed.scale,
         target: parsed.target,
@@ -678,7 +703,11 @@ fn parse_named_view_spec(value: &str) -> Option<ViewSpec> {
         "iso" | "isometric" => (lower, ViewAngle::ISOMETRIC),
         _ => return None,
     };
-    Some(ViewSpec { name, angle })
+    Some(ViewSpec {
+        name,
+        angle,
+        is_preset: true,
+    })
 }
 
 fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
@@ -699,6 +728,7 @@ fn parse_view_spec(value: &str) -> Result<ViewSpec, String> {
                     pitch_deg,
                     roll_deg,
                 },
+                is_preset: false,
             }
         })
         .ok_or_else(|| format!("invalid view '{value}'"))
@@ -1801,6 +1831,131 @@ mod tests {
                 vec![PathBuf::from("armor_right.png")],
             ]
         );
+    }
+
+    #[test]
+    fn preset_views_default_to_ortho_and_can_override_to_perspective() {
+        let model = valid_model().into_os_string();
+
+        for preset in [
+            "front",
+            "back",
+            "left",
+            "right",
+            "top",
+            "bottom",
+            "iso",
+            "isometric",
+        ] {
+            let parsed = parse([
+                OsString::from("--view"),
+                OsString::from(preset),
+                model.clone(),
+            ])
+            .unwrap();
+            assert!(parsed.ortho, "expected --view {preset} to default to ortho");
+        }
+
+        // Numeric views stay perspective unless --ortho is passed.
+        let numeric = parse([
+            OsString::from("--view"),
+            OsString::from("45,35"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert!(!numeric.ortho);
+
+        // --fov without value defaults to 45 and overrides ortho default.
+        let fov_default = parse([
+            model.clone(),
+            OsString::from("--view"),
+            OsString::from("iso"),
+            OsString::from("--fov"),
+        ])
+        .unwrap();
+        assert!(!fov_default.ortho);
+        assert_eq!(fov_default.fov, Some(45.0));
+
+        // --fov with no value followed by another flag also defaults to 45.
+        let fov_before_flag = parse([
+            OsString::from("--view"),
+            OsString::from("iso"),
+            OsString::from("--fov"),
+            OsString::from("-o"),
+            OsString::from("iso.png"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert!(!fov_before_flag.ortho);
+        assert_eq!(fov_before_flag.fov, Some(45.0));
+
+        // --fov with value overrides ortho default.
+        let fov_custom = parse([
+            OsString::from("--view"),
+            OsString::from("iso"),
+            OsString::from("--fov"),
+            OsString::from("60"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert!(!fov_custom.ortho);
+        assert_eq!(fov_custom.fov, Some(60.0));
+
+        // --perspective overrides ortho default and works right before MODEL.
+        let perspective = parse([
+            OsString::from("--view"),
+            OsString::from("iso"),
+            OsString::from("--perspective"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert!(!perspective.ortho);
+        assert_eq!(perspective.fov, None);
+
+        // --perspective and --fov conflict with --ortho.
+        assert!(
+            parse([
+                OsString::from("--ortho"),
+                OsString::from("--perspective"),
+                model.clone(),
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+        assert!(
+            parse([
+                OsString::from("--ortho"),
+                OsString::from("--fov"),
+                model,
+            ])
+            .unwrap_err()
+            .is_usage()
+        );
+    }
+
+    #[test]
+    fn parses_headless_and_transparent_flags() {
+        let model = valid_model().into_os_string();
+
+        // --headless requires --output.
+        assert!(
+            parse([OsString::from("--headless"), model.clone()])
+                .unwrap_err()
+                .is_usage()
+        );
+
+        let with_output = parse([
+            OsString::from("--headless"),
+            OsString::from("--transparent"),
+            OsString::from("-o"),
+            OsString::from("out.png"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(with_output.outputs, vec![PathBuf::from("out.png")]);
+
+        // --transparent alone is accepted without error.
+        assert!(parse([OsString::from("--transparent"), model]).is_ok());
     }
 
     #[test]
