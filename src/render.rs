@@ -25,6 +25,7 @@ use crate::{
 pub enum CaptureFormat {
     Rgba8UnormSrgb,
     Rgba16Float,
+    Rgba32Float,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +47,7 @@ impl CapturedImage {
 
     pub fn bytes_per_pixel(&self) -> usize {
         match self.format {
+            CaptureFormat::Rgba32Float => 16,
             CaptureFormat::Rgba16Float => 8,
             CaptureFormat::Rgba8UnormSrgb => 4,
         }
@@ -514,10 +516,12 @@ pub fn content_bounds(image: &CapturedImage) -> Option<(u32, u32, u32, u32)> {
     let (width, height) = (image.width, image.height);
     let data = image.data.as_slice();
     let is_opaque = |pixel: &[u8]| -> bool {
-        if image.format == CaptureFormat::Rgba16Float {
-            pixel.len() == 8 && f16_bytes_to_u16(&pixel[6..8]) > 0
-        } else {
-            pixel.len() == 4 && pixel[3] > 0
+        match image.format {
+            CaptureFormat::Rgba32Float => {
+                pixel.len() == 16 && f32_bytes_to_f32(&pixel[12..16]) > 0.0
+            }
+            CaptureFormat::Rgba16Float => pixel.len() == 8 && f16_bytes_to_u16(&pixel[6..8]) > 0,
+            CaptureFormat::Rgba8UnormSrgb => pixel.len() == 4 && pixel[3] > 0,
         }
     };
     let bytes_per_pixel = image.bytes_per_pixel();
@@ -586,7 +590,7 @@ const FILL_EDGE_WEIGHT: f32 = 0.7;
 
 pub fn fill_transparent_pixels(image: &mut CapturedImage) {
     let (width, height) = (image.width, image.height);
-    let is16 = image.format == CaptureFormat::Rgba16Float;
+    let format = image.format;
     let bytes_per_pixel = image.bytes_per_pixel();
     if width == 0 || height == 0 {
         return;
@@ -595,20 +599,25 @@ pub fn fill_transparent_pixels(image: &mut CapturedImage) {
     let pixel_rgba = |data: &[u8], index: usize| -> [f32; 4] {
         let start = index * bytes_per_pixel;
         let pixel = &data[start..start + bytes_per_pixel];
-        if is16 {
-            [
+        match format {
+            CaptureFormat::Rgba32Float => [
+                f32_bytes_to_f32(&pixel[0..4]),
+                f32_bytes_to_f32(&pixel[4..8]),
+                f32_bytes_to_f32(&pixel[8..12]),
+                f32_bytes_to_f32(&pixel[12..16]),
+            ],
+            CaptureFormat::Rgba16Float => [
                 f16_bytes_to_u16(&pixel[0..2]) as f32 / 65535.0,
                 f16_bytes_to_u16(&pixel[2..4]) as f32 / 65535.0,
                 f16_bytes_to_u16(&pixel[4..6]) as f32 / 65535.0,
                 f16_bytes_to_u16(&pixel[6..8]) as f32 / 65535.0,
-            ]
-        } else {
-            [
+            ],
+            CaptureFormat::Rgba8UnormSrgb => [
                 pixel[0] as f32 / 255.0,
                 pixel[1] as f32 / 255.0,
                 pixel[2] as f32 / 255.0,
                 pixel[3] as f32 / 255.0,
-            ]
+            ],
         }
     };
     let fill = {
@@ -679,23 +688,31 @@ pub fn fill_transparent_pixels(image: &mut CapturedImage) {
             best
         }
     };
-    let mut fill_pixel = [0u8; 8];
-    if is16 {
-        for (index, component) in fill.iter().chain([&0.0]).enumerate() {
-            fill_pixel[index * 2..index * 2 + 2]
-                .copy_from_slice(&fill_component_to_f16_bits(*component).to_le_bytes());
+    let mut fill_pixel = [0u8; 16];
+    match format {
+        CaptureFormat::Rgba32Float => {
+            for (index, component) in fill.iter().chain([&0.0]).enumerate() {
+                fill_pixel[index * 4..index * 4 + 4].copy_from_slice(&component.to_le_bytes());
+            }
         }
-    } else {
-        fill_pixel[0] = (fill[0] * 255.0).round() as u8;
-        fill_pixel[1] = (fill[1] * 255.0).round() as u8;
-        fill_pixel[2] = (fill[2] * 255.0).round() as u8;
-        fill_pixel[3] = 0;
+        CaptureFormat::Rgba16Float => {
+            for (index, component) in fill.iter().chain([&0.0]).enumerate() {
+                fill_pixel[index * 2..index * 2 + 2]
+                    .copy_from_slice(&fill_component_to_f16_bits(*component).to_le_bytes());
+            }
+        }
+        CaptureFormat::Rgba8UnormSrgb => {
+            fill_pixel[0] = (fill[0] * 255.0).round() as u8;
+            fill_pixel[1] = (fill[1] * 255.0).round() as u8;
+            fill_pixel[2] = (fill[2] * 255.0).round() as u8;
+            fill_pixel[3] = 0;
+        }
     }
     for pixel in image.data.chunks_exact_mut(bytes_per_pixel) {
-        let alpha_is_zero = if is16 {
-            f16_bytes_to_u16(&pixel[6..8]) == 0
-        } else {
-            pixel[3] == 0
+        let alpha_is_zero = match format {
+            CaptureFormat::Rgba32Float => f32_bytes_to_f32(&pixel[12..16]) == 0.0,
+            CaptureFormat::Rgba16Float => f16_bytes_to_u16(&pixel[6..8]) == 0,
+            CaptureFormat::Rgba8UnormSrgb => pixel[3] == 0,
         };
         if alpha_is_zero {
             pixel.copy_from_slice(&fill_pixel[..bytes_per_pixel]);
@@ -737,24 +754,35 @@ pub fn compose_contact_sheet(images: &[CapturedImage]) -> CapturedImage {
         let dst_x0 = pad + col * (cell_w + pad) + (cell_w - img.width) / 2;
         let dst_y0 = pad + row * (cell_h + pad) + (cell_h - img.height) / 2;
         let src = img.data.as_slice();
-        let is_f16 = img.format == CaptureFormat::Rgba16Float;
         let bpp = img.bytes_per_pixel();
         for y in 0..img.height {
             for x in 0..img.width {
                 let si = ((y * img.width + x) as usize) * bpp;
                 let di = (((dst_y0 + y) * total_w + (dst_x0 + x)) as usize) * 4;
-                if is_f16 {
-                    let to_u8 = |b: &[u8]| -> u8 {
-                        let bits = u16::from_le_bytes([b[0], b[1]]);
-                        let v = (f16_bytes_to_u16(&bits.to_le_bytes()) as f32) / 65535.0;
-                        (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
-                    };
-                    canvas[di] = to_u8(&src[si..si + 2]);
-                    canvas[di + 1] = to_u8(&src[si + 2..si + 4]);
-                    canvas[di + 2] = to_u8(&src[si + 4..si + 6]);
-                    canvas[di + 3] = to_u8(&src[si + 6..si + 8]);
-                } else {
-                    canvas[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                match img.format {
+                    CaptureFormat::Rgba32Float => {
+                        let to_u8 = |b: &[u8]| -> u8 {
+                            (f32_bytes_to_f32(b).clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                        };
+                        canvas[di] = to_u8(&src[si..si + 4]);
+                        canvas[di + 1] = to_u8(&src[si + 4..si + 8]);
+                        canvas[di + 2] = to_u8(&src[si + 8..si + 12]);
+                        canvas[di + 3] = to_u8(&src[si + 12..si + 16]);
+                    }
+                    CaptureFormat::Rgba16Float => {
+                        let to_u8 = |b: &[u8]| -> u8 {
+                            let bits = u16::from_le_bytes([b[0], b[1]]);
+                            let v = (f16_bytes_to_u16(&bits.to_le_bytes()) as f32) / 65535.0;
+                            (v.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+                        };
+                        canvas[di] = to_u8(&src[si..si + 2]);
+                        canvas[di + 1] = to_u8(&src[si + 2..si + 4]);
+                        canvas[di + 2] = to_u8(&src[si + 4..si + 6]);
+                        canvas[di + 3] = to_u8(&src[si + 6..si + 8]);
+                    }
+                    CaptureFormat::Rgba8UnormSrgb => {
+                        canvas[di..di + 4].copy_from_slice(&src[si..si + 4]);
+                    }
                 }
             }
         }
@@ -785,13 +813,11 @@ pub fn save_pass_output(job: &SaveJob) -> Result<(), Box<dyn std::error::Error>>
     } else {
         trim_image(&job.image)
     };
-    fill_transparent_pixels(&mut image);
-    save_png(
-        &image,
-        &job.output,
-        job.overwrite,
-        matches!(job.mode, RenderMode::Depth),
-    )?;
+    let autolevel_depth = matches!(job.mode, RenderMode::Depth);
+    if !autolevel_depth {
+        fill_transparent_pixels(&mut image);
+    }
+    save_png(&image, &job.output, job.overwrite, autolevel_depth)?;
     Ok(())
 }
 
@@ -799,22 +825,32 @@ fn save_png(
     image: &CapturedImage,
     path: &Path,
     overwrite: bool,
-    grayscale_16: bool,
+    autolevel_luma_alpha_8: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let dynamic = if image.format == CaptureFormat::Rgba16Float {
-        if grayscale_16 {
-            rgba16float_to_luma16_dynamic(image)?
-        } else {
-            rgba16float_to_dynamic(image)?
+    let dynamic = match image.format {
+        CaptureFormat::Rgba32Float => {
+            if autolevel_luma_alpha_8 {
+                rgba32float_to_autolevel_luma_alpha8_dynamic(image)?
+            } else {
+                return Err("non-autolevel Rgba32Float PNG export is not supported".into());
+            }
         }
-    } else {
-        let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
-            image.width,
-            image.height,
-            image.data.clone(),
-        )
-        .ok_or("failed to build 8-bit RGBA image buffer")?;
-        image::DynamicImage::ImageRgba8(buf)
+        CaptureFormat::Rgba16Float => {
+            if autolevel_luma_alpha_8 {
+                rgba16float_to_autolevel_luma_alpha8_dynamic(image)?
+            } else {
+                rgba16float_to_dynamic(image)?
+            }
+        }
+        CaptureFormat::Rgba8UnormSrgb => {
+            let buf = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+                image.width,
+                image.height,
+                image.data.clone(),
+            )
+            .ok_or("failed to build 8-bit RGBA image buffer")?;
+            image::DynamicImage::ImageRgba8(buf)
+        }
     };
     if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
@@ -826,6 +862,70 @@ fn save_png(
         return Err(Box::new(err));
     }
     Ok(())
+}
+
+fn f32_bytes_to_f32(chunk: &[u8]) -> f32 {
+    let value = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+    if value.is_finite() { value } else { 0.0 }
+}
+
+fn rgba32float_data(image: &CapturedImage) -> Result<&[u8], Box<dyn std::error::Error>> {
+    let expected_bytes = (image.width as usize) * (image.height as usize) * 16;
+    if image.data.len() != expected_bytes {
+        return Err(format!(
+            "unexpected Rgba32Float byte length: got {}, expected {expected_bytes}",
+            image.data.len()
+        )
+        .into());
+    }
+    Ok(&image.data)
+}
+
+fn rgba32float_to_autolevel_luma_alpha8_dynamic(
+    image: &CapturedImage,
+) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
+    let data = rgba32float_data(image)?;
+    let mut min_distance = f32::INFINITY;
+    let mut max_distance = f32::NEG_INFINITY;
+
+    for pixel in data.chunks_exact(16) {
+        let alpha = f32_bytes_to_f32(&pixel[12..16]).clamp(0.0, 1.0);
+        if (alpha * 255.0).round() as u8 == 0 {
+            continue;
+        }
+        let distance = f32_bytes_to_f32(&pixel[0..4]);
+        min_distance = min_distance.min(distance);
+        max_distance = max_distance.max(distance);
+    }
+
+    let distance_range = max_distance - min_distance;
+    let mut pixels = Vec::with_capacity((image.width as usize) * (image.height as usize) * 2);
+    for pixel in data.chunks_exact(16) {
+        let alpha = (f32_bytes_to_f32(&pixel[12..16]).clamp(0.0, 1.0) * 255.0).round() as u8;
+        if alpha == 0 {
+            pixels.push(0);
+            pixels.push(0);
+            continue;
+        }
+        let distance = f32_bytes_to_f32(&pixel[0..4]);
+        let normalized = if distance_range > 0.0 {
+            // Invert view-space distance so near maps to 255 and far maps to 0.
+            ((max_distance - distance) / distance_range).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        let luminance = (normalized * 255.0).round() as u8;
+        pixels.push(luminance);
+        pixels.push(alpha);
+    }
+
+    let buffer = image::ImageBuffer::<image::LumaA<u8>, Vec<u8>>::from_raw(
+        image.width,
+        image.height,
+        pixels,
+    )
+    .ok_or("failed to build 8-bit grayscale+alpha image buffer")?;
+    Ok(image::DynamicImage::ImageLumaA8(buffer))
 }
 
 fn rgba16float_data(image: &CapturedImage) -> Result<&[u8], Box<dyn std::error::Error>> {
@@ -865,24 +965,60 @@ fn rgba16float_to_dynamic(
     Ok(image::DynamicImage::ImageRgba16(buffer))
 }
 
-fn rgba16float_to_luma16_dynamic(
+fn f16_bytes_to_f32(chunk: &[u8]) -> f32 {
+    let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+    let value = f16_to_f32(bits);
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 1.0)
+    }
+}
+
+fn rgba16float_to_autolevel_luma_alpha8_dynamic(
     image: &CapturedImage,
 ) -> Result<image::DynamicImage, Box<dyn std::error::Error>> {
     let data = rgba16float_data(image)?;
-    let mut pixels = Vec::with_capacity((image.width as usize) * (image.height as usize));
+    let mut min_depth = f32::INFINITY;
+    let mut max_depth = f32::NEG_INFINITY;
+
     for pixel in data.chunks_exact(8) {
-        let alpha = f16_bytes_to_u16(&pixel[6..8]);
-        let luma = if alpha == 0 {
-            0
-        } else {
-            f16_bytes_to_u16(&pixel[0..2])
-        };
-        pixels.push(luma);
+        let alpha = f16_bytes_to_f32(&pixel[6..8]);
+        if (alpha * 255.0).round() as u8 == 0 {
+            continue;
+        }
+        let depth = f16_bytes_to_f32(&pixel[0..2]);
+        min_depth = min_depth.min(depth);
+        max_depth = max_depth.max(depth);
     }
-    let buffer =
-        image::ImageBuffer::<image::Luma<u16>, Vec<u16>>::from_raw(image.width, image.height, pixels)
-            .ok_or("failed to build 16-bit grayscale image buffer")?;
-    Ok(image::DynamicImage::ImageLuma16(buffer))
+
+    let depth_range = max_depth - min_depth;
+    let mut pixels = Vec::with_capacity((image.width as usize) * (image.height as usize) * 2);
+    for pixel in data.chunks_exact(8) {
+        let alpha = (f16_bytes_to_f32(&pixel[6..8]) * 255.0).round() as u8;
+        if alpha == 0 {
+            pixels.push(0);
+            pixels.push(0);
+            continue;
+        }
+        let depth = f16_bytes_to_f32(&pixel[0..2]);
+        let normalized = if depth_range > 0.0 {
+            ((depth - min_depth) / depth_range).clamp(0.0, 1.0)
+        } else {
+            depth
+        };
+        let luminance = (normalized * 255.0).round() as u8;
+        pixels.push(luminance);
+        pixels.push(alpha);
+    }
+
+    let buffer = image::ImageBuffer::<image::LumaA<u8>, Vec<u8>>::from_raw(
+        image.width,
+        image.height,
+        pixels,
+    )
+    .ok_or("failed to build 8-bit grayscale+alpha image buffer")?;
+    Ok(image::DynamicImage::ImageLumaA8(buffer))
 }
 
 fn f16_to_f32(bits: u16) -> f32 {
@@ -971,14 +1107,92 @@ mod tests {
     }
 
     #[test]
-    fn saves_16bit_grayscale_png_from_rgba16float() {
-        let path = temp_path("gray16");
+    fn saves_autoleveled_8bit_luma_alpha_png_from_rgba16float() {
+        let path = temp_path("depth-autolevel-luma-alpha8");
         let mut data = Vec::new();
+        // Pixel 0: depth 0.25 (0x3400), alpha 1.0 (0x3C00) -> autoleveled to 0, alpha 255
+        for bits in [0x3400u16, 0x3400u16, 0x3400u16, 0x3C00u16] {
+            data.extend_from_slice(&bits.to_le_bytes());
+        }
+        // Pixel 1: depth 0.50 (0x3800), alpha 1.0 (0x3C00) -> autoleveled to 128, alpha 255
         for bits in [0x3800u16, 0x3800u16, 0x3800u16, 0x3C00u16] {
             data.extend_from_slice(&bits.to_le_bytes());
         }
+        // Pixel 2: depth 0.75 (0x3A00), alpha 1.0 (0x3C00) -> autoleveled to 255, alpha 255
+        for bits in [0x3A00u16, 0x3A00u16, 0x3A00u16, 0x3C00u16] {
+            data.extend_from_slice(&bits.to_le_bytes());
+        }
+        // Pixel 3: depth 1.0 (0x3C00), alpha 0.0 (0x0000) -> ignored for range, saved as [0, 0]
         for bits in [0x3C00u16, 0x3C00u16, 0x3C00u16, 0x0000u16] {
             data.extend_from_slice(&bits.to_le_bytes());
+        }
+        let image = CapturedImage {
+            width: 4,
+            height: 1,
+            format: CaptureFormat::Rgba16Float,
+            data,
+        };
+        save_png(&image, &path, false, true).unwrap();
+        let decoded = image::open(&path).unwrap().to_luma_alpha8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [0, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [128, 255]);
+        assert_eq!(decoded.get_pixel(2, 0).0, [255, 255]);
+        assert_eq!(decoded.get_pixel(3, 0).0, [0, 0]);
+        assert_eq!(
+            image::open(&path).unwrap().color(),
+            image::ColorType::La8
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn saves_autoleveled_8bit_luma_alpha_png_from_rgba32float_distance() {
+        let path = temp_path("depth-autolevel-rgba32float");
+        let mut data = Vec::new();
+        // Pixel 0: near distance 2.0, alpha 1.0 -> autoleveled to 255, alpha 255
+        for value in [2.0f32, 2.0, 2.0, 1.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        // Pixel 1: mid distance 3.0, alpha 1.0 -> autoleveled to 128, alpha 255
+        for value in [3.0f32, 3.0, 3.0, 1.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        // Pixel 2: far distance 4.0, alpha 1.0 -> autoleveled to 0, alpha 255
+        for value in [4.0f32, 4.0, 4.0, 1.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        // Pixel 3: transparent pixel -> ignored for range, saved as [0, 0]
+        for value in [100.0f32, 100.0, 100.0, 0.0] {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        let image = CapturedImage {
+            width: 4,
+            height: 1,
+            format: CaptureFormat::Rgba32Float,
+            data,
+        };
+        save_png(&image, &path, false, true).unwrap();
+        let decoded = image::open(&path).unwrap().to_luma_alpha8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [128, 255]);
+        assert_eq!(decoded.get_pixel(2, 0).0, [0, 255]);
+        assert_eq!(decoded.get_pixel(3, 0).0, [0, 0]);
+        assert_eq!(
+            image::open(&path).unwrap().color(),
+            image::ColorType::La8
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn autolevel_depth_handles_uniform_visible_depth() {
+        let path = temp_path("depth-uniform-luma-alpha8");
+        let mut data = Vec::new();
+        // Both visible pixels have depth 0.50 (0x3800), alpha 1.0 (0x3C00)
+        for _ in 0..2 {
+            for bits in [0x3800u16, 0x3800u16, 0x3800u16, 0x3C00u16] {
+                data.extend_from_slice(&bits.to_le_bytes());
+            }
         }
         let image = CapturedImage {
             width: 2,
@@ -987,9 +1201,9 @@ mod tests {
             data,
         };
         save_png(&image, &path, false, true).unwrap();
-        let decoded = image::open(&path).unwrap().to_luma16();
-        assert!((decoded.get_pixel(0, 0).0[0] as i32 - 32768).abs() <= 1);
-        assert_eq!(decoded.get_pixel(1, 0).0[0], 0);
+        let decoded = image::open(&path).unwrap().to_luma_alpha8();
+        assert_eq!(decoded.get_pixel(0, 0).0, [128, 255]);
+        assert_eq!(decoded.get_pixel(1, 0).0, [128, 255]);
         fs::remove_file(path).unwrap();
     }
 

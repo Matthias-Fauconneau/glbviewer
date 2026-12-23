@@ -176,7 +176,9 @@ impl Projection {
 
 /// Returns the offscreen render target [`Format`] for `mode`.
 pub fn target_format(mode: RenderMode) -> Format {
-    if matches!(mode, RenderMode::Normals | RenderMode::ViewNormals | RenderMode::Depth) {
+    if matches!(mode, RenderMode::Depth) {
+        Format::R32G32B32A32_SFLOAT
+    } else if matches!(mode, RenderMode::Normals | RenderMode::ViewNormals) {
         Format::R16G16B16A16_SFLOAT
     } else {
         Format::R8G8B8A8_SRGB

@@ -987,10 +987,12 @@ impl VulkanRenderer {
     ) -> Result<CapturedImage, Box<dyn std::error::Error>> {
         let vk_format = camera::target_format(mode);
         let cap_format = match vk_format {
+            Format::R32G32B32A32_SFLOAT => CaptureFormat::Rgba32Float,
             Format::R16G16B16A16_SFLOAT => CaptureFormat::Rgba16Float,
             _ => CaptureFormat::Rgba8UnormSrgb,
         };
         let bpp = match cap_format {
+            CaptureFormat::Rgba32Float => 16u64,
             CaptureFormat::Rgba16Float => 8u64,
             CaptureFormat::Rgba8UnormSrgb => 4u64,
         };

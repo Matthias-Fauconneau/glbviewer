@@ -122,7 +122,7 @@ pub enum RenderMode {
     Shadow,
     /// Neutral matte gray clay shading to highlight 3D sculpting volume.
     Clay,
-    /// View-space proximity depth (1.0 near, 0.0 far; 16-bit grayscale PNG).
+    /// View-space proximity depth (autoleveled 8-bit grayscale PNG with alpha; near=255, far=0).
     Depth,
     /// Camera/view-space surface normals (R=+X right, G=+Y down, B=+Z toward camera).
     ViewNormals,
