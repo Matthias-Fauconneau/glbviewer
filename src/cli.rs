@@ -212,6 +212,9 @@ pub struct CliOptions {
     pub frame_parts: Vec<String>,
     pub hide_parts: Vec<String>,
     pub only_parts: Vec<String>,
+    pub keep_full_bounds: bool,
+    pub no_trim: bool,
+    pub ortho_grid: bool,
     pub helpers: bool,
     pub list_parts: bool,
     pub list_joints: bool,
@@ -393,6 +396,18 @@ struct CliArgs {
     #[arg(long = "only-part", value_name = "NAME", value_delimiter = ',')]
     only_part: Vec<String>,
 
+    /// Keep full-model camera framing bounds when filtering with --only-part or --hide-part.
+    #[arg(long = "keep-full-bounds")]
+    keep_full_bounds: bool,
+
+    /// Do not trim transparent borders from saved renders (useful for pixel-aligned overlays).
+    #[arg(long = "no-trim")]
+    no_trim: bool,
+
+    /// Draw a subtle 0.1-unit world-space grid with coordinate labels when rendering with --ortho.
+    #[arg(long = "ortho-grid")]
+    ortho_grid: bool,
+
     /// Draw bounding-box and coordinate-axis visualisation helpers (press H in interactive mode to toggle).
     #[arg(long)]
     helpers: bool,
@@ -500,6 +515,9 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         frame_parts: parsed.frame_part,
         hide_parts: parsed.hide_part,
         only_parts: parsed.only_part,
+        keep_full_bounds: parsed.keep_full_bounds,
+        no_trim: parsed.no_trim,
+        ortho_grid: parsed.ortho_grid,
         helpers: parsed.helpers,
         list_parts: parsed.list_parts,
         list_joints: parsed.list_joints,

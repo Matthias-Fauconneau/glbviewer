@@ -71,6 +71,7 @@ pub struct RenderOptions {
     pub mode: RenderMode,
     pub wireframe: bool,
     pub ortho: bool,
+    pub ortho_grid: bool,
     pub fov: Option<f32>,
     pub scale: Option<f32>,
     pub target: Option<Vec3>,
@@ -217,7 +218,7 @@ impl HeadlessRenderer {
         let view_proj = projection.matrix(aspect) * view_mat;
         let msaa = camera::effective_msaa(options.mode, options.msaa);
 
-        let image = self.renderer.render_offscreen(
+        let mut image = self.renderer.render_offscreen(
             &self.context,
             width,
             height,
@@ -235,6 +236,10 @@ impl HeadlessRenderer {
             options.wireframe,
             &[],
         )?;
+
+        if options.ortho && options.ortho_grid && image.format == CaptureFormat::Rgba8UnormSrgb {
+            draw_ortho_grid_overlay(&mut image, &view_proj, &bounds, options.view);
+        }
 
         Ok(RenderOutput { image })
     }
@@ -307,6 +312,7 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
             mode: pass.mode,
             wireframe: options.wireframe,
             ortho: options.ortho,
+            ortho_grid: options.ortho_grid,
             fov: options.fov,
             scale: options.scale,
             target: options.target,
@@ -327,7 +333,7 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
                     output: output.clone(),
                     overwrite: options.overwrite,
                     mode: pass.mode,
-                    skip_trim: false,
+                    skip_trim: options.no_trim,
                 })?;
             }
         }
@@ -347,6 +353,159 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
     }
 
     Ok(())
+}
+
+/// Draws a subtle 0.1-unit world-space grid with numeric labels onto an orthographic
+/// `Rgba8UnormSrgb` capture using the exact camera `view_proj` matrix.
+fn draw_ortho_grid_overlay(
+    image: &mut CapturedImage,
+    view_proj: &glam::Mat4,
+    bounds: &ModelBounds,
+    view: ViewAngle,
+) {
+    let w = image.width as i32;
+    let h = image.height as i32;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let step = 0.1_f32;
+    let min = bounds.center - Vec3::splat(bounds.radius);
+    let max = bounds.center + Vec3::splat(bounds.radius);
+    let pad = 0.25_f32;
+
+    let project = |p: Vec3| -> (f32, f32) {
+        let clip = *view_proj * p.extend(1.0);
+        let nx = clip.x / clip.w.max(1e-6);
+        let ny = clip.y / clip.w.max(1e-6);
+        ((nx * 0.5 + 0.5) * w as f32, (0.5 - ny * 0.5) * h as f32)
+    };
+
+    let blend_px = |img: &mut CapturedImage, x: i32, y: i32, r: u8, g: u8, b: u8, a: f32| {
+        if x < 0 || y < 0 || x >= img.width as i32 || y >= img.height as i32 {
+            return;
+        }
+        let idx = ((y as u32 * img.width + x as u32) * 4) as usize;
+        let dst_a = img.data[idx + 3] as f32 / 255.0;
+        let out_a = a + dst_a * (1.0 - a);
+        if out_a <= 1e-6 {
+            return;
+        }
+        let mix = |dst: u8, src: u8| -> u8 {
+            ((src as f32 * a + dst as f32 * dst_a * (1.0 - a)) / out_a)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        img.data[idx] = mix(img.data[idx], r);
+        img.data[idx + 1] = mix(img.data[idx + 1], g);
+        img.data[idx + 2] = mix(img.data[idx + 2], b);
+        img.data[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+    };
+
+    let draw_line = |img: &mut CapturedImage, p0: (f32, f32), p1: (f32, f32), is_axis: bool| {
+        let (r, g, b, a) = if is_axis {
+            (220, 70, 50, 0.72)
+        } else {
+            (90, 110, 130, 0.42)
+        };
+        let dx = p1.0 - p0.0;
+        let dy = p1.1 - p0.1;
+        let steps = dx.abs().max(dy.abs()).ceil() as i32;
+        if steps <= 0 {
+            return;
+        }
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = (p0.0 + dx * t).round() as i32;
+            let y = (p0.1 + dy * t).round() as i32;
+            blend_px(img, x, y, r, g, b, a);
+        }
+    };
+
+    let draw_label = |img: &mut CapturedImage, x0: i32, y0: i32, text: &str| {
+        let mut cursor = x0;
+        for ch in text.chars() {
+            let glyph = bitmap_glyph_5x7(ch);
+            for (row_idx, row) in glyph.iter().enumerate() {
+                for col_idx in 0..5 {
+                    if (row >> (4 - col_idx)) & 1 == 1 {
+                        blend_px(img, cursor + col_idx, y0 + row_idx as i32, 24, 32, 42, 0.90);
+                    }
+                }
+            }
+            cursor += 6;
+        }
+    };
+
+    let range_steps = |lo: f32, hi: f32| -> Vec<f32> {
+        let start = ((lo - pad) / step).floor() as i32;
+        let end = ((hi + pad) / step).ceil() as i32;
+        (start..=end).map(|i| i as f32 * step).collect()
+    };
+
+    let forward = view.camera_rotation() * Vec3::NEG_Z;
+    let use_z_horiz = forward.x.abs() >= forward.z.abs();
+
+    // Horizontal lines (world Y ticks).
+    for y in range_steps(min.y, max.y) {
+        let p0 = if use_z_horiz {
+            Vec3::new(bounds.center.x, y, min.z - pad)
+        } else {
+            Vec3::new(min.x - pad, y, bounds.center.z)
+        };
+        let p1 = if use_z_horiz {
+            Vec3::new(bounds.center.x, y, max.z + pad)
+        } else {
+            Vec3::new(max.x + pad, y, bounds.center.z)
+        };
+        let s0 = project(p0);
+        let s1 = project(p1);
+        draw_line(image, s0, s1, y.abs() < 1e-4);
+        let ly = s0.1.round() as i32 - 3;
+        if ly >= 2 && ly + 8 < h {
+            draw_label(image, 4, ly, &format!("{y:.1}"));
+        }
+    }
+
+    // Vertical lines (world X or Z ticks depending on view orientation).
+    if use_z_horiz {
+        for z in range_steps(min.z, max.z) {
+            let s0 = project(Vec3::new(bounds.center.x, min.y - pad, z));
+            let s1 = project(Vec3::new(bounds.center.x, max.y + pad, z));
+            draw_line(image, s0, s1, z.abs() < 1e-4);
+            let lx = s0.0.round() as i32 - 12;
+            if lx >= 32 && lx + 28 < w {
+                draw_label(image, lx, h - 11, &format!("{z:.1}"));
+            }
+        }
+    } else {
+        for x in range_steps(min.x, max.x) {
+            let s0 = project(Vec3::new(x, min.y - pad, bounds.center.z));
+            let s1 = project(Vec3::new(x, max.y + pad, bounds.center.z));
+            draw_line(image, s0, s1, x.abs() < 1e-4);
+            let lx = s0.0.round() as i32 - 12;
+            if lx >= 32 && lx + 28 < w {
+                draw_label(image, lx, h - 11, &format!("{x:.1}"));
+            }
+        }
+    }
+}
+
+fn bitmap_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        _ => [0; 7],
+    }
 }
 
 /// Bounds `(x, y, width, height)` of the non-transparent pixels in a captured

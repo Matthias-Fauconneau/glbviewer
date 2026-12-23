@@ -38,6 +38,13 @@ pub struct UlamSdfGrid {
     pub voxel_max: Vec3,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UlamZone {
+    pub name: String,
+    /// Half-open triangle index ranges `[start_tri, end_tri)`.
+    pub ranges: Vec<[usize; 2]>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct UlamSubmesh {
     pub index: usize,
@@ -50,6 +57,7 @@ pub struct UlamSubmesh {
     pub alpha_mode: Option<String>,
     pub texture_size: Option<(u32, u32)>,
     pub sdf_grid: Option<UlamSdfGrid>,
+    pub zones: Vec<UlamZone>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +223,30 @@ pub fn parse_ulam_metadata(node_name: Option<String>, raw_extras: &str) -> Optio
                             voxel_max: parse_vec3(sg.get("voxel_max")?)?,
                         })
                     });
+                    let zones = sm
+                        .get("zones")
+                        .and_then(|v| v.as_array())
+                        .map(|zarr| {
+                            zarr.iter()
+                                .filter_map(|z| {
+                                    let zname = z.get("name")?.as_str()?.to_owned();
+                                    let ranges = z
+                                        .get("ranges")?
+                                        .as_array()?
+                                        .iter()
+                                        .filter_map(|pair| {
+                                            let p = pair.as_array()?;
+                                            if p.len() != 2 {
+                                                return None;
+                                            }
+                                            Some([p[0].as_u64()? as usize, p[1].as_u64()? as usize])
+                                        })
+                                        .collect();
+                                    Some(UlamZone { name: zname, ranges })
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
                     Some(UlamSubmesh {
                         index,
                         name,
@@ -226,6 +258,7 @@ pub fn parse_ulam_metadata(node_name: Option<String>, raw_extras: &str) -> Optio
                         alpha_mode,
                         texture_size,
                         sdf_grid,
+                        zones,
                     })
                 })
                 .collect()
@@ -258,6 +291,29 @@ pub fn matching_submesh_indices(meta: &UlamMetadata, part_names: &[String]) -> H
         })
         .map(|sm| sm.index)
         .collect()
+}
+
+/// Returns a map from `submesh_index` to matching triangle `[start_tri, end_tri)` ranges
+/// for any `zones` whose name matches `part_names` (case-insensitive).
+pub fn matching_zone_ranges(
+    meta: &UlamMetadata,
+    part_names: &[String],
+) -> std::collections::HashMap<usize, Vec<[usize; 2]>> {
+    let targets: Vec<String> = part_names.iter().map(|p| p.to_ascii_lowercase()).collect();
+    let mut out: std::collections::HashMap<usize, Vec<[usize; 2]>> =
+        std::collections::HashMap::new();
+    for sm in &meta.submeshes {
+        let mut ranges = Vec::new();
+        for zone in &sm.zones {
+            if targets.contains(&zone.name.to_ascii_lowercase()) {
+                ranges.extend_from_slice(&zone.ranges);
+            }
+        }
+        if !ranges.is_empty() {
+            out.insert(sm.index, ranges);
+        }
+    }
+    out
 }
 
 pub fn print_metadata_summary(meta: &UlamMetadata) {
@@ -306,6 +362,10 @@ pub fn print_submesh_line(sm: &UlamSubmesh) {
         "    [{}] {} ({} verts, {} tris, rough={:.2}, metal={:.2}, tex={})",
         sm.index, name, sm.vertices, sm.triangles, sm.roughness, sm.metallic, tex
     );
+    if !sm.zones.is_empty() {
+        let znames: Vec<&str> = sm.zones.iter().map(|z| z.name.as_str()).collect();
+        println!("        zones: {}", znames.join(", "));
+    }
 }
 
 pub fn pick_submesh(

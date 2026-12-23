@@ -147,6 +147,7 @@ pub struct LoadOptions {
     pub frame_parts: Vec<String>,
     pub hide_parts: Vec<String>,
     pub only_parts: Vec<String>,
+    pub keep_full_bounds: bool,
 }
 
 impl From<&CliOptions> for LoadOptions {
@@ -157,6 +158,7 @@ impl From<&CliOptions> for LoadOptions {
             frame_parts: options.frame_parts.clone(),
             hide_parts: options.hide_parts.clone(),
             only_parts: options.only_parts.clone(),
+            keep_full_bounds: options.keep_full_bounds,
         }
     }
 }
@@ -257,6 +259,7 @@ fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, St
             frame_parts: Vec::new(),
             hide_parts: options.hide_parts.clone(),
             only_parts: options.only_parts.clone(),
+            keep_full_bounds: options.keep_full_bounds,
         };
 
         let loaded = load_model_from_bytes(&placement.path, patched, &part_options)?;
@@ -620,26 +623,65 @@ fn load_model_from_bytes(
         );
     }
 
+    let full_bounds_before_part_filter = measure_primitives(&primitives, &[]);
+
     if let (Some(meta), false) = (&parsed_meta, options.only_parts.is_empty()) {
-        let kept = metadata::matching_submesh_indices(meta, &options.only_parts);
-        if kept.is_empty() {
+        let kept_submeshes = metadata::matching_submesh_indices(meta, &options.only_parts);
+        let kept_zones = metadata::matching_zone_ranges(meta, &options.only_parts);
+        if kept_submeshes.is_empty() && kept_zones.is_empty() {
             eprintln!(
                 "warning: only parts {:?} not found in metadata",
                 options.only_parts
             );
         }
-        primitives.retain(|p| kept.contains(&p.submesh_index));
+        primitives.retain_mut(|p| {
+            if kept_submeshes.contains(&p.submesh_index) {
+                true
+            } else if let Some(ranges) = kept_zones.get(&p.submesh_index) {
+                let mut filtered = Vec::new();
+                let tri_count = p.indices.len() / 3;
+                for &[start, end] in ranges {
+                    let s = start.min(tri_count);
+                    let e = end.min(tri_count);
+                    if e > s {
+                        filtered.extend_from_slice(&p.indices[s * 3..e * 3]);
+                    }
+                }
+                p.indices = filtered;
+                !p.indices.is_empty()
+            } else {
+                false
+            }
+        });
     }
 
     if let (Some(meta), false) = (&parsed_meta, options.hide_parts.is_empty()) {
-        let hidden = metadata::matching_submesh_indices(meta, &options.hide_parts);
-        if hidden.is_empty() {
+        let hidden_submeshes = metadata::matching_submesh_indices(meta, &options.hide_parts);
+        let hidden_zones = metadata::matching_zone_ranges(meta, &options.hide_parts);
+        if hidden_submeshes.is_empty() && hidden_zones.is_empty() {
             eprintln!(
                 "warning: hidden parts {:?} not found in metadata",
                 options.hide_parts
             );
         } else {
-            primitives.retain(|p| !hidden.contains(&p.submesh_index));
+            primitives.retain_mut(|p| {
+                if hidden_submeshes.contains(&p.submesh_index) {
+                    return false;
+                }
+                if let Some(ranges) = hidden_zones.get(&p.submesh_index) {
+                    let tri_count = p.indices.len() / 3;
+                    let mut filtered = Vec::with_capacity(p.indices.len());
+                    for tri in 0..tri_count {
+                        let is_hidden = ranges.iter().any(|&[s, e]| tri >= s && tri < e);
+                        if !is_hidden {
+                            filtered.extend_from_slice(&p.indices[tri * 3..tri * 3 + 3]);
+                        }
+                    }
+                    p.indices = filtered;
+                    return !p.indices.is_empty();
+                }
+                true
+            });
         }
     }
 
@@ -677,7 +719,11 @@ fn load_model_from_bytes(
         selected_parts.clone()
     };
 
-    let (bounds, points) = measure_primitives(&primitives, &frame_parts);
+    let (bounds, points) = if options.keep_full_bounds {
+        full_bounds_before_part_filter
+    } else {
+        measure_primitives(&primitives, &frame_parts)
+    };
 
     Ok(LoadedModel {
         primitives,
