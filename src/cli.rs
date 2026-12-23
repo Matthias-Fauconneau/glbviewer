@@ -271,11 +271,13 @@ impl std::error::Error for CliError {}
     about = "A minimal desktop viewer for glTF 2.0 (.glb/.gltf) models",
     after_long_help = "Saved renders have a transparent background whose hidden RGB values are set to a colour chosen per render to contrast with the model, are fitted tightly to the model and trimmed of empty borders, and never overwrite existing files.\n\
         With --output, --view, --light, and --mode may be repeated to render the Cartesian\n\
-        product of all (view, light, mode) passes. --output may also be repeated to save\n\
-        each rendered pass (or contact sheet with --sheet) to multiple files. Placeholders\n\
-        {view}, {light}, and {mode} in --output are expanded per pass; if omitted with\n\
-        multiple passes, -{view}-{mode} (or -{view}-{light}-{mode} when --light is repeated)\n\
-        is appended before .png. With --output, --mode normals saves a 16-bit PNG, and\n\
+        product of all (view, light, mode) passes. When --view and --output are repeated the\n\
+        same number of times (without --sheet), each --view is paired with its corresponding\n\
+        --output path. Otherwise, --output may be repeated to save each rendered pass (or\n\
+        contact sheet with --sheet) to multiple files. Placeholders {view}, {light}, and\n\
+        {mode} in --output are expanded per pass; if omitted with multiple passes for an\n\
+        output, -{view}-{mode} (or -{view}-{light}-{mode} when --light is repeated) is\n\
+        appended before .png. With --output, --mode normals saves a 16-bit PNG, and\n\
         --mode shadow outputs directional sun shadow-map visibility without diffuse shading."
 )]
 struct CliArgs {
@@ -440,7 +442,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
     let passes = if parsed.outputs.is_empty() {
         Vec::new()
     } else {
-        resolve_passes(&parsed.outputs, &views, &lights, &modes)?
+        resolve_passes(&parsed.outputs, &views, &lights, &modes, parsed.sheet)?
     };
 
     let lighting = LightingSettings::from_preset(parsed.light_preset).with_overrides(
@@ -486,17 +488,28 @@ fn resolve_passes(
     views: &[ViewSpec],
     lights: &[LightSpec],
     modes: &[RenderMode],
+    sheet: bool,
 ) -> Result<Vec<RenderPass>, CliError> {
-    let total: usize = views.len()
-        * modes
-            .iter()
-            .map(|m| if m.uses_light() { lights.len() } else { 1 })
-            .sum::<usize>();
-    let multi_pass = total > 1;
+    let pair_views_and_outputs = !sheet && views.len() > 1 && views.len() == templates.len();
+    let per_view_passes: usize = modes
+        .iter()
+        .map(|m| if m.uses_light() { lights.len() } else { 1 })
+        .sum();
+    let total: usize = views.len() * per_view_passes;
+    let multi_pass_per_output = if pair_views_and_outputs {
+        per_view_passes > 1
+    } else {
+        total > 1
+    };
     let mut passes = Vec::with_capacity(total);
     let mut seen_paths = HashSet::new();
 
-    for view in views {
+    for (view_index, view) in views.iter().enumerate() {
+        let view_templates = if pair_views_and_outputs {
+            &templates[view_index..=view_index]
+        } else {
+            templates
+        };
         for &mode in modes {
             let mode_lights = if mode.uses_light() {
                 lights
@@ -505,14 +518,14 @@ fn resolve_passes(
             };
             let include_light_in_suffix = mode.uses_light() && lights.len() > 1;
             for light in mode_lights {
-                let mut outputs = Vec::with_capacity(templates.len());
-                for template in templates {
+                let mut outputs = Vec::with_capacity(view_templates.len());
+                for template in view_templates {
                     let output = resolve_output_path(
                         template,
                         &view.name,
                         &light.name,
                         mode.as_str(),
-                        multi_pass,
+                        multi_pass_per_output,
                         include_light_in_suffix,
                     );
                     if !seen_paths.insert(output.clone()) {
@@ -1671,6 +1684,96 @@ mod tests {
         assert_eq!(
             light_placeholder.passes[0].outputs,
             vec![PathBuf::from("renders/front--45,30-lit.png")]
+        );
+    }
+
+    #[test]
+    fn pairs_matching_multiple_views_and_outputs() {
+        let model = valid_model().into_os_string();
+        let paired = parse([
+            OsString::from("--view"),
+            OsString::from("front"),
+            OsString::from("-o"),
+            OsString::from("front.png"),
+            OsString::from("--view"),
+            OsString::from("back"),
+            OsString::from("-o"),
+            OsString::from("back.png"),
+            OsString::from("-f"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert!(paired.overwrite);
+        assert_eq!(paired.passes.len(), 2);
+        assert_eq!(paired.passes[0].view, parse_view("front").unwrap());
+        assert_eq!(paired.passes[0].outputs, vec![PathBuf::from("front.png")]);
+        assert_eq!(paired.passes[1].view, parse_view("back").unwrap());
+        assert_eq!(paired.passes[1].outputs, vec![PathBuf::from("back.png")]);
+
+        // Comma-separated views pair in order with -o flags.
+        let comma_paired = parse([
+            OsString::from("--view"),
+            OsString::from("left,right"),
+            OsString::from("-o"),
+            OsString::from("l.png"),
+            OsString::from("-o"),
+            OsString::from("r.png"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(comma_paired.passes.len(), 2);
+        assert_eq!(comma_paired.passes[0].view, parse_view("left").unwrap());
+        assert_eq!(comma_paired.passes[0].outputs, vec![PathBuf::from("l.png")]);
+        assert_eq!(comma_paired.passes[1].view, parse_view("right").unwrap());
+        assert_eq!(comma_paired.passes[1].outputs, vec![PathBuf::from("r.png")]);
+
+        // Multiple modes per paired view still expand {mode} or auto-suffix.
+        let paired_modes = parse([
+            OsString::from("--view"),
+            OsString::from("front"),
+            OsString::from("-o"),
+            OsString::from("front_{mode}.png"),
+            OsString::from("--view"),
+            OsString::from("back"),
+            OsString::from("-o"),
+            OsString::from("back_{mode}.png"),
+            OsString::from("--mode"),
+            OsString::from("lit"),
+            OsString::from("--mode"),
+            OsString::from("normals"),
+            model.clone(),
+        ])
+        .unwrap();
+        assert_eq!(paired_modes.passes.len(), 4);
+        assert_eq!(
+            paired_modes
+                .passes
+                .iter()
+                .map(|pass| pass.outputs.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                vec![PathBuf::from("front_lit.png")],
+                vec![PathBuf::from("front_normals.png")],
+                vec![PathBuf::from("back_lit.png")],
+                vec![PathBuf::from("back_normals.png")],
+            ]
+        );
+
+        // Duplicate output paths across paired views are rejected.
+        assert!(
+            parse([
+                OsString::from("--view"),
+                OsString::from("front"),
+                OsString::from("-o"),
+                OsString::from("same.png"),
+                OsString::from("--view"),
+                OsString::from("back"),
+                OsString::from("-o"),
+                OsString::from("same.png"),
+                model,
+            ])
+            .unwrap_err()
+            .is_usage()
         );
     }
 
