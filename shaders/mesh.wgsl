@@ -11,6 +11,9 @@ struct Uniforms {
     pbr_params: vec4<f32>,
     sheen_params: vec4<f32>,
     anisotropy_params: vec4<f32>,
+    optical_params: vec4<f32>,
+    attenuation_params: vec4<f32>,
+    iridescence_params: vec4<f32>,
     lighting_params: vec4<f32>,
     flags: vec4<u32>,
 };
@@ -188,7 +191,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         out_alpha = base.a;
     } else if (alpha_mode == 1u && use_a2c) {
         // Use derivative-based alpha-to-coverage without pixel dithering so layered masked
-        // fur shells stay smooth along grazing-angle silhouettes.
+        // alpha-masked shells stay smooth along grazing-angle silhouettes.
         let soft_factor = smoothstep(0.0, 0.18, raw_sheen);
         let alpha_fw = max(fwidth(base.a), 1e-4);
         let aa_width = max(alpha_fw * mix(1.0, 1.5, soft_factor), mix(1e-4, 0.08, soft_factor));
@@ -342,8 +345,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         sheen_direct = sheen_color * sheen_ndf * sheen_vis;
         base_weight = 1.0 - sheen_max * 0.15;
 
-        // Soft wrap and albedo-weighted backlit rim scattering so pale outer fur picks up
-        // a soft halo glow without blowing out dark near-black shoulder mantle fur.
+        // Soft wrap and albedo-weighted backlit rim scattering for sheen-enabled
+        // materials, weighted to avoid blowing out low-albedo surfaces.
         let sheen_lum = dot(sheen_color, vec3<f32>(0.2126, 0.7152, 0.0722));
         let albedo_lum = dot(albedo, vec3<f32>(0.2126, 0.7152, 0.0722));
         let fiber_transmittance = clamp(mix(albedo_lum, 1.0, 0.15), 0.0, 1.0);
@@ -363,8 +366,8 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
         + scatter * sun_radiance;
 
     // Soft procedural studio dome (three-band hemisphere + dual broad softbox panels +
-    // horizon wrap + clearcoat Fresnel sheen) so glossy crystal and metal read cleanly
-    // without harsh polygonal specular blotches.
+    // horizon wrap + clearcoat Fresnel sheen) so glossy dielectrics and metals read
+    // cleanly without harsh polygonal specular blotches.
     let ambient_intensity = u.light_dir_and_ambient.w;
     let hemi_factor = n.y * 0.5 + 0.5;
     let hemi_color = mix(vec3<f32>(0.50, 0.56, 0.68), vec3<f32>(1.16, 1.18, 1.22), hemi_factor);
@@ -392,14 +395,54 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let env_rough_atten = 1.0 - roughness * 0.48;
     let ambient_spec = env_radiance * fresnel_env * env_rough_atten * ao;
 
-    // Subtle grazing Fresnel rim & cool translucent scatter accent for low-roughness
-    // colored dielectrics/clearcoated surfaces (glacial crystal, enamel, glass).
+    // Subtle grazing Fresnel rim & cool scatter accent for low-roughness dielectrics.
     let edge_fresnel = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.4);
-    let crystal_factor = select(0.0, (1.0 - metallic) * clamp(1.0 - roughness * 1.4, 0.0, 1.0), mode == 0u);
-    let rim_glow = mix(albedo, vec3<f32>(0.68, 0.86, 1.0), 0.45) * edge_fresnel * crystal_factor * 0.26 * ao;
+    let dielectric_gloss = select(0.0, (1.0 - metallic) * clamp(1.0 - roughness * 1.4, 0.0, 1.0), mode == 0u);
+    let rim_glow = mix(albedo, vec3<f32>(0.68, 0.86, 1.0), 0.45) * edge_fresnel * dielectric_gloss * 0.26 * ao;
 
-    let ambient = (ambient_diffuse + ambient_spec + rim_glow) * ambient_intensity;
-    var color = ambient + direct + emissive;
+    // Optional glTF optical extensions (strictly gated to Lit mode).
+    var coat_direct = vec3<f32>(0.0);
+    var coat_env = vec3<f32>(0.0);
+    var volume_scatter = vec3<f32>(0.0);
+    var irid_spec = vec3<f32>(0.0);
+    if (mode == 0u) {
+        let cc_factor = clamp(u.anisotropy_params.z, 0.0, 1.0);
+        if (cc_factor > 0.0) {
+            let cc_rough = clamp(u.anisotropy_params.w, 0.04, 1.0);
+            let cc_ndf = distribution_ggx(n_dot_h, cc_rough);
+            let cc_g = geometry_smith(n_dot_v, n_dot_l, cc_rough);
+            let cc_f = fresnel_schlick(max(dot(half_vec, view_dir), 0.0), vec3<f32>(0.04));
+            coat_direct = ((cc_ndf * cc_g * cc_f) / (4.0 * n_dot_v * n_dot_l + 1e-4)) * cc_factor * sun_radiance * n_dot_l * shadow;
+            let cc_f_env = fresnel_schlick(n_dot_v, vec3<f32>(0.04));
+            coat_env = env_radiance * cc_f_env * cc_factor * (1.0 - cc_rough * 0.55) * ao;
+        }
+        let transmission = clamp(u.optical_params.x, 0.0, 1.0);
+        if (transmission > 0.0) {
+            let ior = max(u.optical_params.y, 1.0);
+            let thickness = max(u.optical_params.z, 0.02);
+            let att_dist = max(u.optical_params.w, 0.001);
+            let att_color = max(u.attenuation_params.rgb, vec3<f32>(0.001));
+            let f0_ior = pow((ior - 1.0) / (ior + 1.0), 2.0);
+            let refr_fresnel = f0_ior + (1.0 - f0_ior) * pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 4.0);
+            let sigma_a = -log(att_color) / att_dist;
+            let beer = exp(-sigma_a * thickness);
+            // Approximate internal forward/wrap scatter through transmissive volume media.
+            let view_back = pow(clamp(dot(view_dir, -light_dir) * 0.5 + 0.5, 0.0, 1.0), 2.2);
+            let internal_glow = beer * mix(albedo, att_color, 0.45) * (0.12 + 0.88 * view_back) * (0.35 + 0.65 * n_dot_v);
+            volume_scatter = (internal_glow * sun_radiance * 0.22 + att_color * refr_fresnel * env_radiance * 0.24) * transmission * ao;
+        }
+        let irid_factor = clamp(u.iridescence_params.x, 0.0, 1.0);
+        if (irid_factor > 0.0) {
+            let irid_ior = max(u.iridescence_params.y, 1.0);
+            let phase = (1.0 - n_dot_v) * 6.28318 * (irid_ior * 0.55);
+            let irid_rgb = 0.5 + 0.5 * cos(phase + vec3<f32>(0.0, 2.094, 4.188));
+            let irid_fresnel = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 1.8);
+            irid_spec = irid_rgb * irid_fresnel * irid_factor * (0.45 + 0.55 * env_radiance) * ao * 0.55;
+        }
+    }
+
+    let ambient = (ambient_diffuse + ambient_spec + rim_glow + coat_env + irid_spec) * ambient_intensity;
+    var color = ambient + direct + coat_direct + volume_scatter + emissive;
     if (u.flags.w != 0u) {
         color = mix(color, vec3<f32>(1.0, 0.75, 0.2), 0.22);
     }

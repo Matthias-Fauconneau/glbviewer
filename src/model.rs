@@ -78,6 +78,15 @@ pub struct MaterialData {
     pub sheen_roughness: f32,
     pub anisotropy_strength: f32,
     pub anisotropy_rotation: f32,
+    pub clearcoat: f32,
+    pub clearcoat_roughness: f32,
+    pub transmission: f32,
+    pub ior: f32,
+    pub thickness: f32,
+    pub attenuation_color: [f32; 3],
+    pub attenuation_distance: f32,
+    pub iridescence: f32,
+    pub iridescence_ior: f32,
     pub transferred_normals: bool,
 }
 
@@ -102,6 +111,15 @@ impl Default for MaterialData {
             sheen_roughness: 0.5,
             anisotropy_strength: 0.0,
             anisotropy_rotation: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
+            attenuation_color: [1.0, 1.0, 1.0],
+            attenuation_distance: 1000.0,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
             transferred_normals: false,
         }
     }
@@ -599,6 +617,15 @@ fn load_model_from_bytes(
                 sheen_roughness: ext.sheen_roughness,
                 anisotropy_strength: ext.anisotropy_strength,
                 anisotropy_rotation: ext.anisotropy_rotation,
+                clearcoat: ext.clearcoat,
+                clearcoat_roughness: ext.clearcoat_roughness,
+                transmission: ext.transmission,
+                ior: ext.ior,
+                thickness: ext.thickness,
+                attenuation_color: ext.attenuation_color,
+                attenuation_distance: ext.attenuation_distance,
+                iridescence: ext.iridescence,
+                iridescence_ior: ext.iridescence_ior,
                 transferred_normals,
             }
         })
@@ -818,6 +845,15 @@ struct MaterialExtensionData {
     sheen_roughness: f32,
     anisotropy_strength: f32,
     anisotropy_rotation: f32,
+    clearcoat: f32,
+    clearcoat_roughness: f32,
+    transmission: f32,
+    ior: f32,
+    thickness: f32,
+    attenuation_color: [f32; 3],
+    attenuation_distance: f32,
+    iridescence: f32,
+    iridescence_ior: f32,
 }
 
 impl Default for MaterialExtensionData {
@@ -827,11 +863,22 @@ impl Default for MaterialExtensionData {
             sheen_roughness: 0.5,
             anisotropy_strength: 0.0,
             anisotropy_rotation: 0.0,
+            clearcoat: 0.0,
+            clearcoat_roughness: 0.0,
+            transmission: 0.0,
+            ior: 1.5,
+            thickness: 0.0,
+            attenuation_color: [1.0, 1.0, 1.0],
+            attenuation_distance: 1000.0,
+            iridescence: 0.0,
+            iridescence_ior: 1.3,
         }
     }
 }
 
-/// Parses `KHR_materials_sheen` and `KHR_materials_anisotropy` factors directly from a GLB JSON chunk.
+/// Parses `KHR_materials_sheen`, `KHR_materials_anisotropy`, `KHR_materials_clearcoat`,
+/// `KHR_materials_transmission`, `KHR_materials_ior`, `KHR_materials_volume`, and
+/// `KHR_materials_iridescence` factors directly from a GLB JSON chunk.
 fn parse_material_extensions(glb_bytes: &[u8]) -> HashMap<usize, MaterialExtensionData> {
     let mut result = HashMap::new();
     if glb_bytes.len() < 20 || &glb_bytes[0..4] != b"glTF" {
@@ -873,6 +920,52 @@ fn parse_material_extensions(glb_bytes: &[u8]) -> HashMap<usize, MaterialExtensi
             }
             if let Some(rotation) = aniso.get("anisotropyRotation").and_then(|v| v.as_f64()) {
                 data.anisotropy_rotation = rotation as f32;
+            }
+        }
+        if let Some(cc) = exts.get("KHR_materials_clearcoat").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(factor) = cc.get("clearcoatFactor").and_then(|v| v.as_f64()) {
+                data.clearcoat = (factor as f32).clamp(0.0, 1.0);
+            }
+            if let Some(rough) = cc.get("clearcoatRoughnessFactor").and_then(|v| v.as_f64()) {
+                data.clearcoat_roughness = (rough as f32).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(tr) = exts.get("KHR_materials_transmission").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(factor) = tr.get("transmissionFactor").and_then(|v| v.as_f64()) {
+                data.transmission = (factor as f32).clamp(0.0, 1.0);
+            }
+        }
+        if let Some(ior_ext) = exts.get("KHR_materials_ior").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(ior_val) = ior_ext.get("ior").and_then(|v| v.as_f64()) {
+                data.ior = (ior_val as f32).max(1.0);
+            }
+        }
+        if let Some(vol) = exts.get("KHR_materials_volume").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(thick) = vol.get("thicknessFactor").and_then(|v| v.as_f64()) {
+                data.thickness = (thick as f32).max(0.0);
+            }
+            if let Some(arr) = vol.get("attenuationColor").and_then(|v| v.as_array())
+                && arr.len() >= 3
+                && let (Some(r), Some(g), Some(b)) =
+                    (arr[0].as_f64(), arr[1].as_f64(), arr[2].as_f64())
+            {
+                data.attenuation_color = [r as f32, g as f32, b as f32];
+            }
+            if let Some(dist) = vol.get("attenuationDistance").and_then(|v| v.as_f64()) {
+                data.attenuation_distance = (dist as f32).max(1e-4);
+            }
+        }
+        if let Some(irid) = exts.get("KHR_materials_iridescence").and_then(|v| v.as_object()) {
+            found = true;
+            if let Some(factor) = irid.get("iridescenceFactor").and_then(|v| v.as_f64()) {
+                data.iridescence = (factor as f32).clamp(0.0, 1.0);
+            }
+            if let Some(ior_val) = irid.get("iridescenceIor").and_then(|v| v.as_f64()) {
+                data.iridescence_ior = (ior_val as f32).max(1.0);
             }
         }
         if found {

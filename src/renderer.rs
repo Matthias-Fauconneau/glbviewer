@@ -152,6 +152,9 @@ struct MeshUniforms {
     pbr_params: [f32; 4],
     sheen_params: [f32; 4],
     anisotropy_params: [f32; 4],
+    optical_params: [f32; 4],
+    attenuation_params: [f32; 4],
+    iridescence_params: [f32; 4],
     lighting_params: [f32; 4],
     flags: [u32; 4],
 }
@@ -604,7 +607,7 @@ impl VulkanRenderer {
         let use_wireframe = wireframe && self.fill_mode_non_solid;
 
         // Draw opaque/mask first, then alpha-blended sorted back-to-front (preserving
-        // authored inner-to-outer order when centers coincide, e.g. concentric fur shells).
+        // authored inner-to-outer order when centers coincide, e.g. concentric shells).
         for pass_blend in [false, true] {
             let mut order: Vec<usize> = (0..self.primitives.len())
                 .filter(|&prim_idx| {
@@ -869,6 +872,24 @@ impl VulkanRenderer {
             anisotropy_params: [
                 mat.anisotropy_strength,
                 mat.anisotropy_rotation,
+                mat.clearcoat,
+                mat.clearcoat_roughness,
+            ],
+            optical_params: [
+                mat.transmission,
+                mat.ior,
+                mat.thickness,
+                mat.attenuation_distance,
+            ],
+            attenuation_params: [
+                mat.attenuation_color[0],
+                mat.attenuation_color[1],
+                mat.attenuation_color[2],
+                0.0,
+            ],
+            iridescence_params: [
+                mat.iridescence,
+                mat.iridescence_ior,
                 0.0,
                 0.0,
             ],
