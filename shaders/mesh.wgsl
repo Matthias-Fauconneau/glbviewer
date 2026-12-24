@@ -135,13 +135,17 @@ fn tonemap(stimulus: vec3<f32>) -> vec3<f32> {
 }
 
 fn compute_shadow(world_pos: vec3<f32>, n: vec3<f32>, light_dir: vec3<f32>) -> f32 {
-    let light_clip = u.light_vp * vec4<f32>(world_pos, 1.0);
+    let n_dot_l = max(dot(n, light_dir), 0.0);
+    // Offset receiver slightly along its geometric normal to prevent self-shadowing
+    // on thin solidified shells without washing out contact shadows.
+    let biased_pos = world_pos + n * (0.002 + 0.003 * (1.0 - n_dot_l));
+    let light_clip = u.light_vp * vec4<f32>(biased_pos, 1.0);
     let ndc = light_clip.xyz / light_clip.w;
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0) {
         return 1.0;
     }
-    let bias = max(0.002 * (1.0 - max(dot(n, light_dir), 0.0)), 0.0005);
+    let bias = max(0.003 * (1.0 - n_dot_l), 0.0008);
     let dims = vec2<f32>(textureDimensions(shadow_tex, 0));
     let texel = 1.0 / dims;
     var vis = 0.0;
@@ -358,25 +362,43 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
     let direct = ((diffuse + specular) * base_weight + sheen_direct) * sun_radiance * n_dot_l * shadow
         + scatter * sun_radiance;
 
-    // Low-intensity procedural studio dome (hemisphere diffuse + soft opposite fill +
-    // gentle Fresnel specular reflection) so inspection views read form and roughness
-    // on the shadow side without requiring an external HDRI.
+    // Soft procedural studio dome (three-band hemisphere + dual broad softbox panels +
+    // horizon wrap + clearcoat Fresnel sheen) so glossy crystal and metal read cleanly
+    // without harsh polygonal specular blotches.
     let ambient_intensity = u.light_dir_and_ambient.w;
     let hemi_factor = n.y * 0.5 + 0.5;
-    let hemi_color = mix(vec3<f32>(0.58, 0.60, 0.66), vec3<f32>(1.18, 1.16, 1.12), hemi_factor);
-    let fill_dir = normalize(vec3<f32>(-light_dir.x, 0.25, -light_dir.z) + vec3<f32>(0.0, 0.0, 1e-4));
-    let fill_diffuse = max(dot(n, fill_dir), 0.0) * 0.35;
-    let ambient_diffuse = (hemi_color + vec3<f32>(fill_diffuse)) * kd * albedo * ao;
+    let hemi_color = mix(vec3<f32>(0.50, 0.56, 0.68), vec3<f32>(1.16, 1.18, 1.22), hemi_factor);
+    let fill_dir = normalize(vec3<f32>(-light_dir.x, 0.30, -light_dir.z) + vec3<f32>(0.0, 0.0, 1e-4));
+    let fill_diffuse = max(dot(n, fill_dir), 0.0) * 0.38;
+    let rim_dir = normalize(vec3<f32>(-view_dir.x * 0.5, 0.45, -view_dir.z * 0.5));
+    let rim_diffuse = max(dot(n, rim_dir), 0.0) * 0.16;
+    let ambient_diffuse = (hemi_color + vec3<f32>(fill_diffuse + rim_diffuse)) * kd * albedo * ao;
 
     let refl_dir = reflect(-view_dir, n);
-    let sky_refl = mix(vec3<f32>(0.32, 0.34, 0.38), vec3<f32>(1.10, 1.08, 1.04), refl_dir.y * 0.5 + 0.5);
-    let softbox = pow(max(dot(refl_dir, normalize(view_dir + vec3<f32>(0.0, 0.85, 0.25))), 0.0), mix(18.0, 2.0, roughness));
-    let env_radiance = sky_refl + vec3<f32>(softbox * (1.0 - roughness) * 0.9);
+    let sky_up = refl_dir.y * 0.5 + 0.5;
+    let sky_horizon = exp(-abs(refl_dir.y) * 3.2);
+    let sky_refl = mix(vec3<f32>(0.24, 0.28, 0.36), vec3<f32>(1.04, 1.08, 1.14), sky_up)
+        + vec3<f32>(0.26, 0.32, 0.42) * sky_horizon;
+    // Dual broad studio softboxes (overhead key + cool side kicker) softened by roughness.
+    let box_pow = mix(14.0, 2.2, roughness);
+    let key_box_dir = normalize(view_dir * 0.45 + vec3<f32>(0.28, 0.86, 0.22));
+    let fill_box_dir = normalize(vec3<f32>(-0.78, 0.32, 0.54));
+    let key_softbox = pow(max(dot(refl_dir, key_box_dir), 0.0), box_pow);
+    let fill_softbox = pow(max(dot(refl_dir, fill_box_dir), 0.0), box_pow * 0.65);
+    let env_radiance = sky_refl
+        + vec3<f32>(1.0, 0.99, 0.98) * (key_softbox * (1.0 - roughness * 0.72) * 0.62)
+        + vec3<f32>(0.68, 0.82, 1.0) * (fill_softbox * (1.0 - roughness * 0.65) * 0.38);
     let fresnel_env = fresnel_schlick(n_dot_v, f0);
-    let env_rough_atten = 1.0 - roughness * 0.55;
+    let env_rough_atten = 1.0 - roughness * 0.48;
     let ambient_spec = env_radiance * fresnel_env * env_rough_atten * ao;
 
-    let ambient = (ambient_diffuse + ambient_spec) * ambient_intensity;
+    // Subtle grazing Fresnel rim & cool translucent scatter accent for low-roughness
+    // colored dielectrics/clearcoated surfaces (glacial crystal, enamel, glass).
+    let edge_fresnel = pow(clamp(1.0 - n_dot_v, 0.0, 1.0), 3.4);
+    let crystal_factor = select(0.0, (1.0 - metallic) * clamp(1.0 - roughness * 1.4, 0.0, 1.0), mode == 0u);
+    let rim_glow = mix(albedo, vec3<f32>(0.68, 0.86, 1.0), 0.45) * edge_fresnel * crystal_factor * 0.26 * ao;
+
+    let ambient = (ambient_diffuse + ambient_spec + rim_glow) * ambient_intensity;
     var color = ambient + direct + emissive;
     if (u.flags.w != 0u) {
         color = mix(color, vec3<f32>(1.0, 0.75, 0.2), 0.22);

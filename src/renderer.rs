@@ -26,7 +26,7 @@ use vulkano::{
         physical::PhysicalDeviceType,
     },
     image::{
-        ImageAspects, ImageSubresourceRange, SampleCount,
+        ImageAspects, ImageLayout, ImageSubresourceRange, SampleCount,
         sampler::{Filter, Sampler, SamplerAddressMode, SamplerCreateInfo, SamplerMipmapMode},
         view::ImageViewCreateInfo,
     },
@@ -43,9 +43,9 @@ use vulkano::{
             depth_stencil::{CompareOp, DepthState, DepthStencilState},
             input_assembly::{InputAssemblyState, PrimitiveTopology},
             multisample::MultisampleState,
-            rasterization::{CullMode, FrontFace, PolygonMode, RasterizationState},
+            rasterization::{CullMode, DepthBiasState, FrontFace, PolygonMode, RasterizationState},
             subpass::PipelineRenderingCreateInfo,
-            vertex_input::VertexDefinition,
+            vertex_input::{VertexDefinition, VertexInputState},
             viewport::Viewport,
         },
     },
@@ -97,6 +97,13 @@ macro_rules! shader {
 shader!(shadow);
 shader!(mesh);
 shader!(lines);
+shader!(bloom);
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BloomUniforms {
+    texel_size_and_params: [f32; 4],
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, BufferContents, Vertex)]
@@ -258,9 +265,11 @@ struct LinesPipelineKey {
 pub struct VulkanRenderer {
     mesh_shader: Arc<ShaderModule>,
     lines_shader: Arc<ShaderModule>,
+    bloom_shader: Arc<ShaderModule>,
     shadow_pipeline: Arc<GraphicsPipeline>,
     mesh_pipelines: HashMap<MeshPipelineKey, Arc<GraphicsPipeline>>,
     lines_pipelines: HashMap<LinesPipelineKey, Arc<GraphicsPipeline>>,
+    bloom_pipelines: HashMap<Format, Arc<GraphicsPipeline>>,
     shadow_image_view: Arc<ImageView>,
     tex_sampler: Arc<Sampler>,
     shadow_sampler: Arc<Sampler>,
@@ -273,6 +282,7 @@ pub struct VulkanRenderer {
     primitives: Vec<GpuPrimitive>,
     model_data: LoadedModel,
     msaa_cache: HashMap<(u32, u32, Format, SampleCount), (Arc<ImageView>, Arc<ImageView>)>,
+    bloom_cache: HashMap<(u32, u32, Format), Arc<ImageView>>,
     depth_cache: HashMap<(u32, u32, SampleCount), Arc<ImageView>>,
     fill_mode_non_solid: bool,
     alpha_to_one: bool,
@@ -287,6 +297,7 @@ impl VulkanRenderer {
         let shadow_shader = shadow::load(&context.device)?;
         let mesh_shader = mesh::load(&context.device)?;
         let lines_shader = lines::load(&context.device)?;
+        let bloom_shader = bloom::load(&context.device)?;
 
         let shadow_pipeline = build_shadow_pipeline(context, &shadow_shader)?;
 
@@ -375,9 +386,11 @@ impl VulkanRenderer {
         let mut renderer = Self {
             mesh_shader,
             lines_shader,
+            bloom_shader,
             shadow_pipeline,
             mesh_pipelines: HashMap::new(),
             lines_pipelines: HashMap::new(),
+            bloom_pipelines: HashMap::new(),
             shadow_image_view,
             tex_sampler,
             shadow_sampler,
@@ -390,6 +403,7 @@ impl VulkanRenderer {
             primitives: Vec::new(),
             model_data: model.clone(),
             msaa_cache: HashMap::new(),
+            bloom_cache: HashMap::new(),
             depth_cache: HashMap::new(),
             fill_mode_non_solid: context.device.enabled_features().fill_mode_non_solid,
             alpha_to_one: context.device.enabled_features().alpha_to_one,
@@ -525,15 +539,21 @@ impl VulkanRenderer {
 
         let target_format = target.format();
         let samples = sample_count_for(msaa);
+        let use_bloom = matches!(mode, RenderMode::Lit);
+        let scene_target = if use_bloom {
+            self.ensure_bloom_target(context, width, height, target_format)?
+        } else {
+            target.clone()
+        };
 
         // 2. Main color/depth pass.
         let (color_view, resolve_view, depth_view) = if samples != SampleCount::Sample1 {
             let (msaa_color, msaa_depth) =
                 self.ensure_msaa_targets(context, width, height, target_format, samples)?;
-            (msaa_color, Some(target), msaa_depth)
+            (msaa_color, Some(scene_target.clone()), msaa_depth)
         } else {
             let depth = self.ensure_depth_target(context, width, height, SampleCount::Sample1)?;
-            (target, None, depth)
+            (scene_target.clone(), None, depth)
         };
 
         commands
@@ -685,6 +705,80 @@ impl VulkanRenderer {
         }
 
         commands.end_rendering()?;
+
+        // 3. Shared highlight/emissive bloom pass for both headless and interactive Lit views.
+        if use_bloom {
+            let bloom_pipeline = self.get_or_create_bloom_pipeline(context, target_format)?;
+            let layout = &bloom_pipeline.layout().set_layouts()[0];
+            let ubo = from_slice(
+                context,
+                BufferUsage::UNIFORM_BUFFER,
+                &[BloomUniforms {
+                    texel_size_and_params: [
+                        1.0 / width.max(1) as f32,
+                        1.0 / height.max(1) as f32,
+                        0.78,
+                        0.28,
+                    ],
+                }],
+            )?;
+            let img_info = DescriptorImageInfo {
+                image_view: Some(&scene_target),
+                image_layout: ImageLayout::ShaderReadOnlyOptimal,
+                ..default()
+            };
+            let samp_info = DescriptorImageInfo {
+                sampler: Some(&self.tonemap_lut_sampler),
+                ..default()
+            };
+            let buf_info = DescriptorBufferInfo {
+                buffer: Some(ubo.buffer()),
+                offset: ubo.offset(),
+                range: None,
+            };
+            let set = DescriptorSet::new(
+                &context.descriptor_set_allocator,
+                layout,
+                &[
+                    WriteDescriptorSet::image(0, &img_info),
+                    WriteDescriptorSet::image(1, &samp_info),
+                    WriteDescriptorSet::buffer(2, &buf_info),
+                ],
+                &[],
+            )?;
+            commands
+                .begin_rendering(RenderingInfo {
+                    color_attachments: vec![Some(RenderingAttachmentInfo {
+                        load_op: AttachmentLoadOp::DontCare,
+                        store_op: AttachmentStoreOp::Store,
+                        ..RenderingAttachmentInfo::new(target)
+                    })],
+                    ..default()
+                })?
+                .set_viewport(
+                    0,
+                    [Viewport {
+                        offset: [0.0, 0.0],
+                        extent: [width as f32, height as f32],
+                        min_depth: 0.0,
+                        max_depth: 1.0,
+                    }]
+                    .into_iter()
+                    .collect(),
+                )?
+                .bind_pipeline_graphics(bloom_pipeline.clone())?
+                .bind_descriptor_sets(
+                    PipelineBindPoint::Graphics,
+                    bloom_pipeline.layout().clone(),
+                    0,
+                    set,
+                )?;
+            unsafe {
+                commands.draw(3, 1, 0, 0)?;
+            }
+            commands.end_rendering()?;
+        }
+
         Ok(())
     }
 
@@ -1133,6 +1227,74 @@ impl VulkanRenderer {
         Ok((color_view, depth_view))
     }
 
+    fn ensure_bloom_target(
+        &mut self,
+        context: &Context,
+        width: u32,
+        height: u32,
+        format: Format,
+    ) -> Result<Arc<ImageView>, Box<dyn std::error::Error>> {
+        let key = (width, height, format);
+        if let Some(view) = self.bloom_cache.get(&key) {
+            return Ok(view.clone());
+        }
+        let image = Image::new(
+            &context.memory_allocator,
+            &ImageCreateInfo {
+                image_type: ImageType::Dim2d,
+                format,
+                extent: [width, height, 1],
+                usage: ImageUsage::COLOR_ATTACHMENT | ImageUsage::SAMPLED,
+                ..default()
+            },
+            &default(),
+        )?;
+        let view = ImageView::new_default(&image)?;
+        self.bloom_cache.insert(key, view.clone());
+        Ok(view)
+    }
+
+    fn get_or_create_bloom_pipeline(
+        &mut self,
+        context: &Context,
+        format: Format,
+    ) -> Result<Arc<GraphicsPipeline>, Box<dyn std::error::Error>> {
+        if let Some(p) = self.bloom_pipelines.get(&format) {
+            return Ok(p.clone());
+        }
+        let vert = self.bloom_shader.entry_point("vertex").unwrap();
+        let frag = self.bloom_shader.entry_point("fragment").unwrap();
+        let stages = [&vert, &frag].map(PipelineShaderStageCreateInfo::new);
+        let layout = PipelineLayout::from_stages(&context.device, &stages)?;
+        let pipeline = GraphicsPipeline::new(
+            &context.device,
+            None,
+            &GraphicsPipelineCreateInfo {
+                stages: &stages,
+                vertex_input_state: Some(&VertexInputState::default()),
+                input_assembly_state: Some(&InputAssemblyState::default()),
+                viewport_state: Some(&default()),
+                rasterization_state: Some(&RasterizationState::default()),
+                multisample_state: Some(&MultisampleState::default()),
+                color_blend_state: Some(&ColorBlendState {
+                    attachments: &[ColorBlendAttachmentState::default()],
+                    ..default()
+                }),
+                dynamic_state: &[DynamicState::Viewport],
+                subpass: Some(
+                    (&PipelineRenderingCreateInfo {
+                        color_attachment_formats: &[Some(format)],
+                        ..default()
+                    })
+                        .into(),
+                ),
+                ..GraphicsPipelineCreateInfo::new(&layout)
+            },
+        )?;
+        self.bloom_pipelines.insert(format, pipeline.clone());
+        Ok(pipeline)
+    }
+
     fn get_or_create_mesh_pipeline(
         &mut self,
         context: &Context,
@@ -1345,7 +1507,11 @@ fn build_shadow_pipeline(
             rasterization_state: Some(&RasterizationState {
                 cull_mode: CullMode::None,
                 front_face: FrontFace::CounterClockwise,
-                depth_bias: Some(Default::default()),
+                depth_bias: Some(DepthBiasState {
+                    constant_factor: 1.5,
+                    clamp: 0.0,
+                    slope_factor: 2.0,
+                }),
                 ..default()
             }),
             depth_stencil_state: Some(&DepthStencilState {
