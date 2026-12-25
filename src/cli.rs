@@ -68,6 +68,13 @@ impl ViewAngle {
         roll_deg: 0.0,
     };
 
+    /// Preset three-quarter view (-30° yaw, 0° pitch).
+    pub const THREE_QUARTER: Self = Self {
+        yaw_deg: -30.0,
+        pitch_deg: 0.0,
+        roll_deg: 0.0,
+    };
+
     /// Rotation applied to the orbiting camera around the origin so it views
     /// the model from this direction.
     pub fn camera_rotation(self) -> Quat {
@@ -208,10 +215,10 @@ pub struct CliOptions {
     pub target: Option<Vec3>,
     pub zoom: Option<f32>,
     pub msaa: Option<Msaa>,
-    pub parts: Vec<String>,
-    pub frame_parts: Vec<String>,
-    pub hide_parts: Vec<String>,
-    pub only_parts: Vec<String>,
+    pub highlights: Vec<String>,
+    pub frame_targets: Vec<String>,
+    pub hide_targets: Vec<String>,
+    pub only_targets: Vec<String>,
     pub keep_full_bounds: bool,
     pub no_trim: bool,
     pub ortho_grid: bool,
@@ -301,7 +308,7 @@ struct CliArgs {
     #[arg(long, value_name = "SIZE|WIDTHxHEIGHT", requires = "outputs", value_parser = parse_size)]
     size: Option<RenderSize>,
 
-    /// Initial camera/view orientation (repeatable with --output): preset(s) (front, back, left, right, top, bottom, iso/isometric; comma-separated allowed) or <YAW,PITCH[,ROLL]> in degrees [default: front].
+    /// Initial camera/view orientation (repeatable with --output): preset(s) (front, back, left, right, top, bottom, iso/isometric, three_quarter/three-quarter/3/4; comma-separated allowed) or <YAW,PITCH[,ROLL]> in degrees [default: front].
     #[arg(long = "view", allow_hyphen_values = true, value_parser = parse_view_specs)]
     view: Vec<Vec<ViewSpec>>,
 
@@ -345,7 +352,7 @@ struct CliArgs {
     #[arg(long, requires = "outputs")]
     sheet: bool,
 
-    /// Use an orthographic projection instead of perspective (default for named view presets: front, back, left, right, top, bottom, iso).
+    /// Use an orthographic projection instead of perspective (default for named view presets: front, back, left, right, top, bottom, iso, three_quarter).
     #[arg(long)]
     ortho: bool,
 
@@ -381,22 +388,22 @@ struct CliArgs {
     target: Option<Vec3>,
 
     /// Frame and highlight named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
-    #[arg(long = "part", value_name = "NAME", value_delimiter = ',')]
-    part: Vec<String>,
+    #[arg(long = "highlight", value_name = "NAME", value_delimiter = ',')]
+    highlight: Vec<String>,
 
-    /// Frame named submesh(es)/part(s) without highlighting them (repeatable or comma-separated).
-    #[arg(long = "frame-part", value_name = "NAME", value_delimiter = ',')]
-    frame_part: Vec<String>,
+    /// Frame named submesh(es)/part(s), zone(s), or skeleton joint(s) without highlighting them (repeatable or comma-separated).
+    #[arg(long = "frame", value_name = "NAME", value_delimiter = ',')]
+    frame: Vec<String>,
 
-    /// Hide named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
-    #[arg(long = "hide-part", value_name = "NAME", value_delimiter = ',')]
-    hide_part: Vec<String>,
+    /// Hide named submesh(es)/part(s) or zone(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
+    #[arg(long = "hide", value_name = "NAME", value_delimiter = ',')]
+    hide: Vec<String>,
 
-    /// Show only named submesh(es)/part(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
-    #[arg(long = "only-part", value_name = "NAME", value_delimiter = ',')]
-    only_part: Vec<String>,
+    /// Show only named submesh(es)/part(s) or zone(s) from embedded `extras.ulam` metadata (repeatable or comma-separated).
+    #[arg(long = "only", value_name = "NAME", value_delimiter = ',')]
+    only: Vec<String>,
 
-    /// Keep full-model camera framing bounds when filtering with --only-part or --hide-part.
+    /// Keep full-model camera framing bounds when filtering with --only or --hide.
     #[arg(long = "keep-full-bounds")]
     keep_full_bounds: bool,
 
@@ -511,10 +518,10 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<CliOptions, Cli
         target: parsed.target,
         zoom: parsed.zoom,
         msaa: parsed.msaa,
-        parts: parsed.part,
-        frame_parts: parsed.frame_part,
-        hide_parts: parsed.hide_part,
-        only_parts: parsed.only_part,
+        highlights: parsed.highlight,
+        frame_targets: parsed.frame,
+        hide_targets: parsed.hide,
+        only_targets: parsed.only,
         keep_full_bounds: parsed.keep_full_bounds,
         no_trim: parsed.no_trim,
         ortho_grid: parsed.ortho_grid,
@@ -719,6 +726,8 @@ fn parse_named_view_spec(value: &str) -> Option<ViewSpec> {
             },
         ),
         "iso" | "isometric" => (lower, ViewAngle::ISOMETRIC),
+        "three_quarter" | "three-quarter" => (lower, ViewAngle::THREE_QUARTER),
+        "3/4" => ("three_quarter".to_string(), ViewAngle::THREE_QUARTER),
         _ => return None,
     };
     Some(ViewSpec {
@@ -1236,6 +1245,19 @@ mod tests {
         .unwrap();
         assert_eq!(iso.view, ViewAngle::ISOMETRIC);
         assert!(iso.outputs.is_empty());
+
+        for name in ["three_quarter", "three-quarter", "3/4", "THREE_QUARTER"] {
+            let three_quarter = parse([
+                OsString::from("--view"),
+                OsString::from(name),
+                model.clone(),
+            ])
+            .unwrap();
+            assert_eq!(three_quarter.view, ViewAngle::THREE_QUARTER);
+            assert!(three_quarter.ortho);
+            assert!(three_quarter.outputs.is_empty());
+        }
+        assert_eq!(parse_view_spec("3/4").unwrap().name, "three_quarter");
 
         let top = parse([
             OsString::from("--view"),
@@ -1864,6 +1886,9 @@ mod tests {
             "bottom",
             "iso",
             "isometric",
+            "three_quarter",
+            "three-quarter",
+            "3/4",
         ] {
             let parsed = parse([
                 OsString::from("--view"),
@@ -1977,19 +2002,25 @@ mod tests {
     }
 
     #[test]
-    fn parses_only_part_repeatable_and_comma_separated() {
+    fn parses_only_hide_frame_and_highlight_flags() {
         let model = valid_model().into_os_string();
         let parsed = parse([
-            OsString::from("--only-part"),
+            OsString::from("--only"),
             OsString::from("head,torso"),
-            OsString::from("--only-part"),
+            OsString::from("--only"),
             OsString::from("left_arm"),
-            OsString::from("--hide-part"),
+            OsString::from("--hide"),
             OsString::from("visor"),
+            OsString::from("--frame"),
+            OsString::from("neck,left_hand"),
+            OsString::from("--highlight"),
+            OsString::from("torso"),
             model,
         ])
         .unwrap();
-        assert_eq!(parsed.only_parts, vec!["head", "torso", "left_arm"]);
-        assert_eq!(parsed.hide_parts, vec!["visor"]);
+        assert_eq!(parsed.only_targets, vec!["head", "torso", "left_arm"]);
+        assert_eq!(parsed.hide_targets, vec!["visor"]);
+        assert_eq!(parsed.frame_targets, vec!["neck", "left_hand"]);
+        assert_eq!(parsed.highlights, vec!["torso"]);
     }
 }

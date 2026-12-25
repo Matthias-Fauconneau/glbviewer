@@ -59,6 +59,7 @@ and `--output` renders. `<VIEW>` accepts a case-insensitive preset name or a
 | `top`               | `0,90`               | Top-down (`+Y`)                       |
 | `bottom`            | `0,-90`              | Bottom-up (`-Y`)                      |
 | `iso` / `isometric` | `45,35.26439`        | Isometric front-right-above           |
+| `three_quarter` / `three-quarter` / `3/4` | `-30,0` | Three-quarter front-left (level) |
 
 For custom `<yaw>,<pitch>` angles in degrees:
 - `yaw` orbits horizontally around the vertical axis (`0` = front/`+Z`, `90` = right/`+X`, `-90` = left/`-X`, `180` = back/`-Z`).

@@ -3,7 +3,7 @@
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs,
     path::Path,
 };
@@ -161,10 +161,10 @@ pub struct LoadedModel {
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LoadOptions {
     pub poses: Vec<JointPose>,
-    pub parts: Vec<String>,
-    pub frame_parts: Vec<String>,
-    pub hide_parts: Vec<String>,
-    pub only_parts: Vec<String>,
+    pub highlights: Vec<String>,
+    pub frame_targets: Vec<String>,
+    pub hide_targets: Vec<String>,
+    pub only_targets: Vec<String>,
     pub keep_full_bounds: bool,
 }
 
@@ -172,10 +172,10 @@ impl From<&CliOptions> for LoadOptions {
     fn from(options: &CliOptions) -> Self {
         Self {
             poses: options.poses.clone(),
-            parts: options.parts.clone(),
-            frame_parts: options.frame_parts.clone(),
-            hide_parts: options.hide_parts.clone(),
-            only_parts: options.only_parts.clone(),
+            highlights: options.highlights.clone(),
+            frame_targets: options.frame_targets.clone(),
+            hide_targets: options.hide_targets.clone(),
+            only_targets: options.only_targets.clone(),
             keep_full_bounds: options.keep_full_bounds,
         }
     }
@@ -273,10 +273,10 @@ fn load_ulam_scene(path: &Path, options: &LoadOptions) -> Result<LoadedModel, St
 
         let part_options = LoadOptions {
             poses: placement_poses,
-            parts: Vec::new(),
-            frame_parts: Vec::new(),
-            hide_parts: options.hide_parts.clone(),
-            only_parts: options.only_parts.clone(),
+            highlights: Vec::new(),
+            frame_targets: Vec::new(),
+            hide_targets: options.hide_targets.clone(),
+            only_targets: options.only_targets.clone(),
             keep_full_bounds: options.keep_full_bounds,
         };
 
@@ -484,35 +484,20 @@ fn load_model_from_bytes(
     // Compute pose overrides per node index (supports optional `<skin_or_node>/<joint>` scoping).
     let mut pose_rotations: HashMap<usize, Quat> = HashMap::new();
     for pose in &options.poses {
-        let target_raw = pose.joint.to_ascii_lowercase();
-        let (scope, target) = match target_raw.split_once('/') {
-            Some((s, j)) => (Some(s), j),
-            None => (None, target_raw.as_str()),
-        };
-        let mut matched = false;
-        for &ni in &joint_nodes {
-            if let Some(scope_name) = scope {
-                let in_scope = joint_skin_names
-                    .get(&ni)
-                    .is_some_and(|names| names.iter().any(|n| n == scope_name));
-                if !in_scope {
-                    continue;
-                }
-            }
-            if let Some(node) = gltf.nodes().nth(ni)
-                && node
-                    .name()
-                    .is_some_and(|n| n.to_ascii_lowercase() == target)
-            {
-                pose_rotations
-                    .entry(ni)
-                    .and_modify(|q| *q *= pose.rotation)
-                    .or_insert(pose.rotation);
-                matched = true;
-            }
+        let matched_nodes =
+            matching_joint_nodes(&gltf, &joint_nodes, &joint_skin_names, &pose.joint);
+        if matched_nodes.is_empty() {
+            return Err(format!(
+                "--pose joint '{}' not found in skeleton\n{}",
+                pose.joint,
+                format_available_joints(&joints)
+            ));
         }
-        if !matched {
-            eprintln!("warning: --pose joint '{}' not found in skeleton", pose.joint);
+        for ni in matched_nodes {
+            pose_rotations
+                .entry(ni)
+                .and_modify(|q| *q *= pose.rotation)
+                .or_insert(pose.rotation);
         }
     }
 
@@ -637,8 +622,20 @@ fn load_model_from_bytes(
     // Parse optional `EXT_mesh_gpu_instancing` node extensions directly from the GLB JSON chunk.
     let gpu_instances = parse_gpu_instancing(&patched, &buffers);
 
+    // Pre-resolve any `--frame` targets that reference joints so we can collect
+    // their skinned vertex positions during primitive extraction.
+    let mut frame_target_joint_nodes: HashSet<usize> = HashSet::new();
+    if !options.frame_targets.is_empty() {
+        for name in &options.frame_targets {
+            for ni in matching_joint_nodes(&gltf, &joint_nodes, &joint_skin_names, name) {
+                frame_target_joint_nodes.insert(ni);
+            }
+        }
+    }
+
     // Extract primitives in scene traversal order.
     let mut primitives = Vec::new();
+    let mut joint_vertex_positions: HashMap<usize, Vec<Vec3>> = HashMap::new();
     for root in scene.nodes() {
         collect_primitives(
             &root,
@@ -646,21 +643,88 @@ fn load_model_from_bytes(
             &buffers,
             default_mat_idx,
             &gpu_instances,
+            &frame_target_joint_nodes,
+            &mut joint_vertex_positions,
             &mut primitives,
         );
     }
 
     let full_bounds_before_part_filter = measure_primitives(&primitives, &[]);
 
-    if let (Some(meta), false) = (&parsed_meta, options.only_parts.is_empty()) {
-        let kept_submeshes = metadata::matching_submesh_indices(meta, &options.only_parts);
-        let kept_zones = metadata::matching_zone_ranges(meta, &options.only_parts);
-        if kept_submeshes.is_empty() && kept_zones.is_empty() {
-            eprintln!(
-                "warning: only parts {:?} not found in metadata",
-                options.only_parts
-            );
+    // Validate and resolve `--frame` targets (submeshes, zones, and joints).
+    let mut frame_submeshes: HashSet<usize> = HashSet::new();
+    let mut frame_zone_ranges: HashMap<usize, Vec<[usize; 2]>> = HashMap::new();
+    let mut frame_zone_points: Vec<Vec3> = Vec::new();
+    if !options.frame_targets.is_empty() {
+        let mut missing_frame_targets = Vec::new();
+        for name in &options.frame_targets {
+            let single = std::slice::from_ref(name);
+            let matched_submeshes = parsed_meta
+                .as_ref()
+                .map(|meta| metadata::matching_submesh_indices(meta, single))
+                .unwrap_or_default();
+            let matched_zones = parsed_meta
+                .as_ref()
+                .map(|meta| metadata::matching_zone_ranges(meta, single))
+                .unwrap_or_default();
+            let matched_joints =
+                matching_joint_nodes(&gltf, &joint_nodes, &joint_skin_names, name);
+            if matched_submeshes.is_empty() && matched_zones.is_empty() && matched_joints.is_empty()
+            {
+                missing_frame_targets.push(name.as_str());
+            } else {
+                frame_submeshes.extend(matched_submeshes);
+                for (sm_idx, ranges) in matched_zones {
+                    frame_zone_ranges
+                        .entry(sm_idx)
+                        .or_default()
+                        .extend_from_slice(&ranges);
+                }
+            }
         }
+        if !missing_frame_targets.is_empty() {
+            return Err(format!(
+                "--frame target(s) not found: {}\n{}\n{}",
+                missing_frame_targets.join(", "),
+                metadata::format_available_parts_and_zones(parsed_meta.as_ref()),
+                format_available_joints(&joints)
+            ));
+        }
+        if !frame_zone_ranges.is_empty() {
+            for prim in &primitives {
+                if let Some(ranges) = frame_zone_ranges.get(&prim.submesh_index) {
+                    collect_zone_points(prim, ranges, &mut frame_zone_points);
+                }
+            }
+        }
+    }
+
+    if !options.only_targets.is_empty() {
+        let Some(meta) = &parsed_meta else {
+            return Err(format!(
+                "--only target(s) not found: {}\n{}",
+                options.only_targets.join(", "),
+                metadata::format_available_parts_and_zones(None)
+            ));
+        };
+        let mut missing = Vec::new();
+        for name in &options.only_targets {
+            let single = std::slice::from_ref(name);
+            let submeshes = metadata::matching_submesh_indices(meta, single);
+            let zones = metadata::matching_zone_ranges(meta, single);
+            if submeshes.is_empty() && zones.is_empty() {
+                missing.push(name.as_str());
+            }
+        }
+        if !missing.is_empty() {
+            return Err(format!(
+                "--only target(s) not found: {}\n{}",
+                missing.join(", "),
+                metadata::format_available_parts_and_zones(Some(meta))
+            ));
+        }
+        let kept_submeshes = metadata::matching_submesh_indices(meta, &options.only_targets);
+        let kept_zones = metadata::matching_zone_ranges(meta, &options.only_targets);
         primitives.retain_mut(|p| {
             if kept_submeshes.contains(&p.submesh_index) {
                 true
@@ -682,44 +746,75 @@ fn load_model_from_bytes(
         });
     }
 
-    if let (Some(meta), false) = (&parsed_meta, options.hide_parts.is_empty()) {
-        let hidden_submeshes = metadata::matching_submesh_indices(meta, &options.hide_parts);
-        let hidden_zones = metadata::matching_zone_ranges(meta, &options.hide_parts);
-        if hidden_submeshes.is_empty() && hidden_zones.is_empty() {
-            eprintln!(
-                "warning: hidden parts {:?} not found in metadata",
-                options.hide_parts
-            );
-        } else {
-            primitives.retain_mut(|p| {
-                if hidden_submeshes.contains(&p.submesh_index) {
-                    return false;
-                }
-                if let Some(ranges) = hidden_zones.get(&p.submesh_index) {
-                    let tri_count = p.indices.len() / 3;
-                    let mut filtered = Vec::with_capacity(p.indices.len());
-                    for tri in 0..tri_count {
-                        let is_hidden = ranges.iter().any(|&[s, e]| tri >= s && tri < e);
-                        if !is_hidden {
-                            filtered.extend_from_slice(&p.indices[tri * 3..tri * 3 + 3]);
-                        }
-                    }
-                    p.indices = filtered;
-                    return !p.indices.is_empty();
-                }
-                true
-            });
+    if !options.hide_targets.is_empty() {
+        let Some(meta) = &parsed_meta else {
+            return Err(format!(
+                "--hide target(s) not found: {}\n{}",
+                options.hide_targets.join(", "),
+                metadata::format_available_parts_and_zones(None)
+            ));
+        };
+        let mut missing = Vec::new();
+        for name in &options.hide_targets {
+            let single = std::slice::from_ref(name);
+            let submeshes = metadata::matching_submesh_indices(meta, single);
+            let zones = metadata::matching_zone_ranges(meta, single);
+            if submeshes.is_empty() && zones.is_empty() {
+                missing.push(name.as_str());
+            }
         }
+        if !missing.is_empty() {
+            return Err(format!(
+                "--hide target(s) not found: {}\n{}",
+                missing.join(", "),
+                metadata::format_available_parts_and_zones(Some(meta))
+            ));
+        }
+        let hidden_submeshes = metadata::matching_submesh_indices(meta, &options.hide_targets);
+        let hidden_zones = metadata::matching_zone_ranges(meta, &options.hide_targets);
+        primitives.retain_mut(|p| {
+            if hidden_submeshes.contains(&p.submesh_index) {
+                return false;
+            }
+            if let Some(ranges) = hidden_zones.get(&p.submesh_index) {
+                let tri_count = p.indices.len() / 3;
+                let mut filtered = Vec::with_capacity(p.indices.len());
+                for tri in 0..tri_count {
+                    let is_hidden = ranges.iter().any(|&[s, e]| tri >= s && tri < e);
+                    if !is_hidden {
+                        filtered.extend_from_slice(&p.indices[tri * 3..tri * 3 + 3]);
+                    }
+                }
+                p.indices = filtered;
+                return !p.indices.is_empty();
+            }
+            true
+        });
     }
 
-    let selected_parts = if let (Some(meta), false) = (&parsed_meta, options.parts.is_empty()) {
-        let matching = metadata::matching_submesh_indices(meta, &options.parts);
-        if matching.is_empty() {
-            eprintln!(
-                "warning: parts {:?} not found in metadata; framing full model",
-                options.parts
-            );
+    let selected_parts = if !options.highlights.is_empty() {
+        let Some(meta) = &parsed_meta else {
+            return Err(format!(
+                "--highlight target(s) not found: {}\n{}",
+                options.highlights.join(", "),
+                metadata::format_available_parts_and_zones(None)
+            ));
+        };
+        let mut missing = Vec::new();
+        for name in &options.highlights {
+            let single = std::slice::from_ref(name);
+            if metadata::matching_submesh_indices(meta, single).is_empty() {
+                missing.push(name.as_str());
+            }
         }
+        if !missing.is_empty() {
+            return Err(format!(
+                "--highlight target(s) not found: {}\n{}",
+                missing.join(", "),
+                metadata::format_available_parts_and_zones(Some(meta))
+            ));
+        }
+        let matching = metadata::matching_submesh_indices(meta, &options.highlights);
         meta.submeshes
             .iter()
             .filter(|sm| matching.contains(&sm.index))
@@ -729,27 +824,38 @@ fn load_model_from_bytes(
         Vec::new()
     };
 
-    let frame_parts = if let (Some(meta), false) = (&parsed_meta, options.frame_parts.is_empty()) {
-        let matching = metadata::matching_submesh_indices(meta, &options.frame_parts);
-        if matching.is_empty() {
-            eprintln!(
-                "warning: frame parts {:?} not found in metadata; framing full model",
-                options.frame_parts
-            );
-        }
-        meta.submeshes
-            .iter()
-            .filter(|sm| matching.contains(&sm.index))
-            .map(|sm| sm.index)
-            .collect()
-    } else {
-        selected_parts.clone()
-    };
-
     let (bounds, points) = if options.keep_full_bounds {
         full_bounds_before_part_filter
+    } else if !options.frame_targets.is_empty() {
+        let mut frame_points = Vec::new();
+        if !frame_submeshes.is_empty() {
+            for prim in primitives
+                .iter()
+                .filter(|p| frame_submeshes.contains(&p.submesh_index))
+            {
+                frame_points.reserve(prim.positions.len());
+                for &p in &prim.positions {
+                    frame_points.push(prim.transform.transform_point3(Vec3::from(p)));
+                }
+            }
+        }
+        frame_points.extend(frame_zone_points);
+        for &node_index in &frame_target_joint_nodes {
+            if let Some(verts) = joint_vertex_positions.get(&node_index)
+                && !verts.is_empty()
+            {
+                frame_points.extend_from_slice(verts);
+            } else if let Some(world) = node_world.get(&node_index) {
+                frame_points.push(world.transform_point3(Vec3::ZERO));
+            }
+        }
+        if frame_points.is_empty() {
+            measure_primitives(&primitives, &[])
+        } else {
+            measure_points(frame_points)
+        }
     } else {
-        measure_primitives(&primitives, &frame_parts)
+        measure_primitives(&primitives, &selected_parts)
     };
 
     Ok(LoadedModel {
@@ -1183,11 +1289,16 @@ fn collect_primitives(
     buffers: &[Vec<u8>],
     default_mat_idx: usize,
     gpu_instances: &HashMap<usize, Vec<GpuInstance>>,
+    target_joint_nodes: &HashSet<usize>,
+    joint_vertex_positions: &mut HashMap<usize, Vec<Vec3>>,
     out: &mut Vec<LoadedPrimitive>,
 ) {
     let world_tf = node_world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY);
 
-    // Build skinning matrices if this node has a skin.
+    // Build skinning matrices and joint node mapping if this node has a skin.
+    let skin_joint_nodes: Option<Vec<usize>> = node
+        .skin()
+        .map(|skin| skin.joints().map(|j| j.index()).collect());
     let skin_mats: Option<Vec<Mat4>> = node.skin().map(|skin| {
         let reader = skin.reader(|buf| buffers.get(buf.index()).map(Vec::as_slice));
         let inv_binds: Vec<Mat4> = reader
@@ -1241,6 +1352,7 @@ fn collect_primitives(
             {
                 let joints: Vec<[u16; 4]> = joints_iter.into_u16().collect();
                 let weights: Vec<[f32; 4]> = weights_iter.into_f32().collect();
+                let collect_joint_verts = !target_joint_nodes.is_empty();
                 for (i, pos) in positions.iter_mut().enumerate() {
                     let j = joints.get(i).copied().unwrap_or([0; 4]);
                     let w = weights.get(i).copied().unwrap_or([1.0, 0.0, 0.0, 0.0]);
@@ -1249,6 +1361,21 @@ fn collect_primitives(
                         + mats.get(j[2] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[2]
                         + mats.get(j[3] as usize).copied().unwrap_or(Mat4::IDENTITY) * w[3];
                     *pos = skin_mat.transform_point3(Vec3::from(*pos)).to_array();
+                    if collect_joint_verts
+                        && let Some(skin_nodes) = &skin_joint_nodes
+                    {
+                        for k in 0..4 {
+                            if w[k] > 0.0
+                                && let Some(&ni) = skin_nodes.get(j[k] as usize)
+                                && target_joint_nodes.contains(&ni)
+                            {
+                                joint_vertex_positions
+                                    .entry(ni)
+                                    .or_default()
+                                    .push(world_tf.transform_point3(Vec3::from(*pos)));
+                            }
+                        }
+                    }
                     let normal_mat = Mat3::from_mat4(skin_mat).inverse().transpose();
                     normals[i] = (normal_mat * Vec3::from(normals[i]))
                         .normalize_or_zero()
@@ -1323,6 +1450,22 @@ fn collect_primitives(
                             }
                         }
                         inst_transform = world_tf;
+                        if !target_joint_nodes.is_empty()
+                            && let Some(skin_nodes) = &skin_joint_nodes
+                        {
+                            for k in 0..4 {
+                                if w[k] > 0.0
+                                    && let Some(&ni) = skin_nodes.get(j[k] as usize)
+                                    && target_joint_nodes.contains(&ni)
+                                {
+                                    let entry = joint_vertex_positions.entry(ni).or_default();
+                                    entry.reserve(inst_positions.len());
+                                    for &pos in &inst_positions {
+                                        entry.push(inst_transform.transform_point3(Vec3::from(pos)));
+                                    }
+                                }
+                            }
+                        }
                     } else if let Some(node_normal) = override_normal {
                         // Pre-multiply by inst.matrix^T so normal_mat((world_tf * inst.matrix)^-T)
                         // cancels inst.matrix and yields world_tf^-T * node_normal.
@@ -1364,7 +1507,16 @@ fn collect_primitives(
     }
 
     for child in node.children() {
-        collect_primitives(&child, node_world, buffers, default_mat_idx, gpu_instances, out);
+        collect_primitives(
+            &child,
+            node_world,
+            buffers,
+            default_mat_idx,
+            gpu_instances,
+            target_joint_nodes,
+            joint_vertex_positions,
+            out,
+        );
     }
 }
 
@@ -1393,6 +1545,79 @@ pub fn bounds_for_selection(
         .filter(|p| selected_parts.is_empty() || selected_parts.contains(&p.submesh_index));
     bounding_sphere(filtered.map(|p| (p.local_aabb, p.transform)))
         .map(|(center, radius)| ModelBounds { center, radius })
+}
+
+fn matching_joint_nodes(
+    gltf: &gltf::Gltf,
+    joint_nodes: &[usize],
+    joint_skin_names: &HashMap<usize, Vec<String>>,
+    query: &str,
+) -> Vec<usize> {
+    let target_raw = query.to_ascii_lowercase();
+    let (scope, target) = match target_raw.split_once('/') {
+        Some((s, j)) => (Some(s), j),
+        None => (None, target_raw.as_str()),
+    };
+    let mut matched = Vec::new();
+    for &ni in joint_nodes {
+        if let Some(scope_name) = scope {
+            let in_scope = joint_skin_names
+                .get(&ni)
+                .is_some_and(|names| names.iter().any(|n| n == scope_name));
+            if !in_scope {
+                continue;
+            }
+        }
+        if let Some(node) = gltf.nodes().nth(ni)
+            && node
+                .name()
+                .is_some_and(|n| n.to_ascii_lowercase() == target)
+        {
+            matched.push(ni);
+        }
+    }
+    matched
+}
+
+fn format_available_joints(joints: &[JointInfo]) -> String {
+    if joints.is_empty() {
+        return "available joints: none (no skeleton found)".to_string();
+    }
+    let names: Vec<&str> = joints
+        .iter()
+        .filter_map(|j| j.name.as_deref())
+        .collect();
+    format!("available joints: {}", names.join(", "))
+}
+
+fn collect_zone_points(prim: &LoadedPrimitive, ranges: &[[usize; 2]], out: &mut Vec<Vec3>) {
+    let tri_count = prim.indices.len() / 3;
+    let mut seen: HashSet<u32> = HashSet::new();
+    for &[start, end] in ranges {
+        let s = start.min(tri_count);
+        let e = end.min(tri_count);
+        for &idx in &prim.indices[s * 3..e * 3] {
+            if seen.insert(idx)
+                && let Some(&pos) = prim.positions.get(idx as usize)
+            {
+                out.push(prim.transform.transform_point3(Vec3::from(pos)));
+            }
+        }
+    }
+}
+
+fn measure_points(points: Vec<Vec3>) -> (Option<ModelBounds>, ModelPoints) {
+    let mut min = Vec3::INFINITY;
+    let mut max = Vec3::NEG_INFINITY;
+    for &p in &points {
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let bounds = min.is_finite().then(|| ModelBounds {
+        center: (min + max) / 2.0,
+        radius: ((max - min).length() / 2.0).max(1e-3),
+    });
+    (bounds, ModelPoints(points))
 }
 
 fn measure_primitives(
@@ -1629,5 +1854,208 @@ mod tests {
             worst < 1e-3,
             "runtime vs merged posed frog vertex mismatch: worst_vert={worst:.6}"
         );
+    }
+
+    fn build_skinned_zone_test_glb() -> Vec<u8> {
+        // Two triangles along X: tri 0 in [0..1] (weighted to joint_a),
+        // tri 1 in [10..11] (weighted to joint_b). Also includes unskinned joint_empty at (20, 0, 0).
+        let positions: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [10.0, 0.0, 0.0],
+            [11.0, 0.0, 0.0],
+            [10.0, 1.0, 0.0],
+        ];
+        let indices: [u16; 6] = [0, 1, 2, 3, 4, 5];
+        let joints_attr: [[u8; 4]; 6] = [
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [0, 0, 0, 0],
+            [1, 0, 0, 0],
+            [1, 0, 0, 0],
+            [1, 0, 0, 0],
+        ];
+        let weights_attr: [[f32; 4]; 6] = [[1.0, 0.0, 0.0, 0.0]; 6];
+
+        let mut bin = Vec::new();
+        let pos_offset = bin.len();
+        for p in &positions {
+            for f in p {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let pos_len = bin.len() - pos_offset;
+
+        let idx_offset = bin.len();
+        for i in &indices {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        let idx_len = bin.len() - idx_offset;
+
+        // Pad to 4-byte alignment
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+        let jnt_offset = bin.len();
+        for j in &joints_attr {
+            bin.extend_from_slice(j);
+        }
+        let jnt_len = bin.len() - jnt_offset;
+
+        let wgt_offset = bin.len();
+        for w in &weights_attr {
+            for f in w {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let wgt_len = bin.len() - wgt_offset;
+
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let json = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0, 1, 2, 3] }],
+            "nodes": [
+                { "name": "mesh_root", "mesh": 0, "skin": 0, "extras": {
+                    "ulam": {
+                        "version": 1,
+                        "inputs": ["test.ulam"],
+                        "entry": "test",
+                        "bounds": { "min": [0.0, 0.0, 0.0], "max": [11.0, 1.0, 0.0], "center": [5.5, 0.5, 0.0], "size": [11.0, 1.0, 0.0] },
+                        "stats": { "submeshes": 1, "vertices": 6, "triangles": 2 },
+                        "submeshes": [{
+                            "index": 0,
+                            "name": "body",
+                            "vertices": 6,
+                            "triangles": 2,
+                            "bounds": { "min": [0.0, 0.0, 0.0], "max": [11.0, 1.0, 0.0], "center": [5.5, 0.5, 0.0], "size": [11.0, 1.0, 0.0] },
+                            "zones": [
+                                { "name": "left_zone", "ranges": [[0, 1]] },
+                                { "name": "right_zone", "ranges": [[1, 2]] }
+                            ]
+                        }]
+                    }
+                }},
+                { "name": "joint_a", "translation": [0.0, 0.0, 0.0] },
+                { "name": "joint_b", "translation": [0.0, 0.0, 0.0] },
+                { "name": "joint_empty", "translation": [20.0, 0.0, 0.0] }
+            ],
+            "skins": [{ "joints": [1, 2, 3] }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": {
+                        "POSITION": 0,
+                        "JOINTS_0": 2,
+                        "WEIGHTS_0": 3
+                    },
+                    "indices": 1
+                }]
+            }],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_offset, "byteLength": pos_len },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": idx_len },
+                { "buffer": 0, "byteOffset": jnt_offset, "byteLength": jnt_len },
+                { "buffer": 0, "byteOffset": wgt_offset, "byteLength": wgt_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3",
+                  "min": [0.0, 0.0, 0.0], "max": [11.0, 1.0, 0.0] },
+                { "bufferView": 1, "componentType": 5123, "count": 6, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5121, "count": 6, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5126, "count": 6, "type": "VEC4" }
+            ]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&json).unwrap();
+        while json_bytes.len() % 4 != 0 {
+            json_bytes.push(b' ');
+        }
+
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+        glb
+    }
+
+    #[test]
+    fn frame_zone_and_joint_bounds_and_missing_target_errors() {
+        let glb = build_skinned_zone_test_glb();
+        let path = Path::new("test_frame_targets.glb");
+
+        // Frame zone "right_zone" -> covers [10..11] x [0..1]
+        let zone_opts = LoadOptions {
+            frame_targets: vec!["right_zone".to_string()],
+            ..Default::default()
+        };
+        let loaded = load_model_from_bytes(path, &glb, &zone_opts).expect("load right_zone");
+        let b = loaded.bounds.expect("zone bounds");
+        assert!(b.center.abs_diff_eq(Vec3::new(10.5, 0.5, 0.0), 1e-4));
+
+        // Frame joint "joint_a" -> covers skinned vertices in [0..1] x [0..1]
+        let joint_opts = LoadOptions {
+            frame_targets: vec!["joint_a".to_string()],
+            ..Default::default()
+        };
+        let loaded = load_model_from_bytes(path, &glb, &joint_opts).expect("load joint_a");
+        let b = loaded.bounds.expect("joint_a bounds");
+        assert!(b.center.abs_diff_eq(Vec3::new(0.5, 0.5, 0.0), 1e-4));
+
+        // Frame unskinned joint "joint_empty" -> falls back to world position (20, 0, 0)
+        let empty_joint_opts = LoadOptions {
+            frame_targets: vec!["joint_empty".to_string()],
+            ..Default::default()
+        };
+        let loaded = load_model_from_bytes(path, &glb, &empty_joint_opts).expect("load joint_empty");
+        let b = loaded.bounds.expect("joint_empty bounds");
+        assert!(b.center.abs_diff_eq(Vec3::new(20.0, 0.0, 0.0), 1e-4));
+
+        // Missing --frame target errors and lists available parts, zones, and joints
+        let missing_frame = LoadOptions {
+            frame_targets: vec!["does_not_exist".to_string()],
+            ..Default::default()
+        };
+        let err = load_model_from_bytes(path, &glb, &missing_frame).unwrap_err();
+        assert!(err.contains("does_not_exist"), "{err}");
+        assert!(err.contains("body"), "{err}");
+        assert!(err.contains("left_zone"), "{err}");
+        assert!(err.contains("right_zone"), "{err}");
+        assert!(err.contains("joint_a"), "{err}");
+        assert!(err.contains("joint_b"), "{err}");
+        assert!(err.contains("joint_empty"), "{err}");
+
+        // Missing --only target errors and lists available parts and zones
+        let missing_only = LoadOptions {
+            only_targets: vec!["nope".to_string()],
+            ..Default::default()
+        };
+        let err = load_model_from_bytes(path, &glb, &missing_only).unwrap_err();
+        assert!(err.contains("nope"), "{err}");
+        assert!(err.contains("body"), "{err}");
+        assert!(err.contains("left_zone"), "{err}");
+
+        // Missing --pose joint errors and lists available joints
+        let missing_pose = LoadOptions {
+            poses: vec![JointPose {
+                joint: "missing_bone".to_string(),
+                rotation: Quat::IDENTITY,
+            }],
+            ..Default::default()
+        };
+        let err = load_model_from_bytes(path, &glb, &missing_pose).unwrap_err();
+        assert!(err.contains("missing_bone"), "{err}");
+        assert!(err.contains("joint_a"), "{err}");
     }
 }

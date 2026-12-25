@@ -316,6 +316,39 @@ pub fn matching_zone_ranges(
     out
 }
 
+/// Formats available submesh (part) names and zone names from metadata for error messages.
+pub fn format_available_parts_and_zones(meta: Option<&UlamMetadata>) -> String {
+    let Some(meta) = meta else {
+        return "available parts: none (no extras.ulam metadata found)\navailable zones: none"
+            .to_string();
+    };
+    let mut part_names: Vec<&str> = Vec::new();
+    let mut zone_names: Vec<&str> = Vec::new();
+    for sm in &meta.submeshes {
+        if let Some(name) = sm.name.as_deref()
+            && !part_names.contains(&name)
+        {
+            part_names.push(name);
+        }
+        for zone in &sm.zones {
+            if !zone_names.contains(&zone.name.as_str()) {
+                zone_names.push(zone.name.as_str());
+            }
+        }
+    }
+    let parts_str = if part_names.is_empty() {
+        "none".to_string()
+    } else {
+        part_names.join(", ")
+    };
+    let zones_str = if zone_names.is_empty() {
+        "none".to_string()
+    } else {
+        zone_names.join(", ")
+    };
+    format!("available parts: {parts_str}\navailable zones: {zones_str}")
+}
+
 pub fn print_metadata_summary(meta: &UlamMetadata) {
     println!(
         "Ulam metadata (node={}, entry={}, inputs=[{}]):",
