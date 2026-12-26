@@ -131,7 +131,7 @@ pub enum RenderMode {
     Clay,
     /// View-space proximity depth (autoleveled 8-bit grayscale PNG with alpha; near=255, far=0).
     Depth,
-    /// Camera/view-space surface normals (R=+X right, G=+Y down, B=+Z toward camera).
+    /// Camera/view-space surface normals (R=+X right, G=+Y up, B=+Z toward camera).
     ViewNormals,
     /// Triangle winding check: front-facing triangles in shaded green, back-facing in magenta.
     Winding,

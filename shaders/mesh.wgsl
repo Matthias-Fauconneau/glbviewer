@@ -204,7 +204,7 @@ fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> @locatio
 
     if (mode == 8u) {
         let vn = normalize((u.view * vec4<f32>(n, 0.0)).xyz);
-        return vec4<f32>(vec3<f32>(vn.x, -vn.y, vn.z) * 0.5 + 0.5, out_alpha);
+        return vec4<f32>(vec3<f32>(vn.x, vn.y, vn.z) * 0.5 + 0.5, out_alpha);
     }
 
     if (mode == 9u) {

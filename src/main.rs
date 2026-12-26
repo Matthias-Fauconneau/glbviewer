@@ -266,7 +266,92 @@ impl Widget for ViewerWidget {
     }
 }
 
+fn run_worker() -> ExitCode {
+    use std::io::{BufRead, Write};
+
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    let mut renderer: Option<glbviewer::render::HeadlessRenderer> = None;
+
+    for line in stdin.lock().lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(err) => {
+                eprintln!("worker stdin error: {err}");
+                return ExitCode::from(1);
+            }
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let resp = (|| -> Result<usize, Box<dyn std::error::Error>> {
+            let value: serde_json::Value = serde_json::from_str(trimmed)?;
+            if value.get("quit").and_then(|v| v.as_bool()) == Some(true) {
+                return Ok(usize::MAX);
+            }
+            let batches = value
+                .get("batches")
+                .and_then(|v| v.as_array())
+                .ok_or("worker request missing 'batches' array")?;
+            let mut count = 0usize;
+            for batch in batches {
+                let args = batch
+                    .as_array()
+                    .ok_or("each entry in 'batches' must be an array of strings")?;
+                let os_args: Vec<std::ffi::OsString> = args
+                    .iter()
+                    .map(|item| {
+                        item.as_str()
+                            .map(std::ffi::OsString::from)
+                            .ok_or("batch argument must be a string")
+                    })
+                    .collect::<Result<_, _>>()?;
+                let options = cli::parse(os_args)?;
+                let model_path = PathBuf::from(&options.model.dir).join(&options.model.file);
+                let load_options = LoadOptions::from(&options);
+                if let Some(ref mut hr) = renderer {
+                    if count == 0 {
+                        hr.reload(&model_path, &load_options)?;
+                    }
+                } else {
+                    renderer = Some(glbviewer::render::HeadlessRenderer::load(
+                        &model_path,
+                        &load_options,
+                    )?);
+                }
+                if let Some(ref mut hr) = renderer {
+                    glbviewer::render::run_headless_on(hr, &options)?;
+                }
+                count += 1;
+            }
+            Ok(count)
+        })();
+        match resp {
+            Ok(usize::MAX) => {
+                let _ = writeln!(out, r#"{{"ok":true,"quit":true}}"#);
+                let _ = out.flush();
+                return ExitCode::SUCCESS;
+            }
+            Ok(count) => {
+                let _ = writeln!(out, r#"{{"ok":true,"batches":{count}}}"#);
+                let _ = out.flush();
+            }
+            Err(err) => {
+                let msg = serde_json::json!({ "ok": false, "error": err.to_string() });
+                let _ = writeln!(out, "{msg}");
+                let _ = out.flush();
+            }
+        }
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--worker")) {
+        return run_worker();
+    }
     let options = match cli::parse(std::env::args_os().skip(1)) {
         Ok(options) => options,
         Err(err) => {

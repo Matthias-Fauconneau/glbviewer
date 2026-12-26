@@ -282,6 +282,15 @@ pub fn run_headless(options: &CliOptions) -> Result<(), Box<dyn std::error::Erro
     }
 
     let mut headless = HeadlessRenderer::from_loaded(loaded)?;
+    run_headless_on(&mut headless, options)
+}
+
+/// Renders all passes described by `options` using an already-initialized [`HeadlessRenderer`].
+/// Reused by both [`run_headless`] and persistent `--worker` mode.
+pub fn run_headless_on(
+    headless: &mut HeadlessRenderer,
+    options: &CliOptions,
+) -> Result<(), Box<dyn std::error::Error>> {
 
     let shared_view_scale = if options.scale.is_none() && options.target.is_none() {
         let mut rotations = Vec::new();
